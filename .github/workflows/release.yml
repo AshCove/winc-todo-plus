@@ -110,14 +110,14 @@ jobs:
           TARGET_NAME: ${{ matrix.name }}
         run: |
           mkdir -p dist
-          root="$PWD"
-          zip="$root/dist/$BINARY-$TARGET_NAME.zip"
+          zip_rel="dist/$BINARY-$TARGET_NAME.zip"
           if [ "$RUNNER_OS" = Windows ]; then
-            pwsh -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath '$zip'"
+            pwsh -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath '$zip_rel'"
           else
-            (cd stage && zip -q -r "$zip" .)
-            unzip -Z "$zip" "$BINARY" | grep -q '^-rwx' || {
-              echo "$zip does not preserve executable bit on $BINARY" >&2
+            root="$PWD"
+            (cd stage && zip -q -r "$root/$zip_rel" .)
+            unzip -Z "$zip_rel" "$BINARY" | grep -q '^-rwx' || {
+              echo "$zip_rel does not preserve executable bit on $BINARY" >&2
               exit 1
             }
           fi
