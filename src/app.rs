@@ -2190,7 +2190,11 @@ fn apply_incremental_change(text: &mut String, change: &Value) {
     let Some(end_byte) = line_col_to_byte(text, end_line as usize, end_col as usize) else {
         return;
     };
-    if start_byte <= end_byte && end_byte <= text.len() {
+    if start_byte <= end_byte
+        && end_byte <= text.len()
+        && text.is_char_boundary(start_byte)
+        && text.is_char_boundary(end_byte)
+    {
         text.replace_range(start_byte..end_byte, replacement);
     }
 }
