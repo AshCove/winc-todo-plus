@@ -43,14 +43,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            selftest: true
-          - name: macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            selftest: false
           - name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -83,11 +75,7 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            export MACOSX_DEPLOYMENT_TARGET=12.0
-          fi
-          cargo build --release --target "$TARGET"
+        run: cargo build --release --target "$TARGET"
       - name: Stage binary
         env:
           TARGET: ${{ matrix.target }}
@@ -128,8 +116,56 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  build-macos:
+    needs: tag
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install macOS Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+      - name: Build, self-test, and package arm64 + x64
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=12.0
+          mkdir -p dist
+          root="$PWD"
+
+          for pair in "macos-arm64:aarch64-apple-darwin" "macos-x64:x86_64-apple-darwin"; do
+            name="${pair%%:*}"
+            target="${pair##*:}"
+            echo "::group::Build $name ($target)"
+            cargo build --release --target "$target"
+            rm -rf stage
+            mkdir -p stage
+            cp "target/$target/release/$BINARY" "stage/$BINARY"
+            chmod +x "stage/$BINARY"
+            if [ "$name" = "macos-arm64" ]; then
+              "./stage/$BINARY" --selftest
+            fi
+            zip_rel="dist/$BINARY-$name.zip"
+            (cd stage && zip -q -r "$root/$zip_rel" .)
+            unzip -Z "$zip_rel" "$BINARY" | grep -q '^-rwx' || {
+              echo "$zip_rel does not preserve executable bit on $BINARY" >&2
+              exit 1
+            }
+            echo "::endgroup::"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
   release:
-    needs: [tag, build]
+    needs: [tag, build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
