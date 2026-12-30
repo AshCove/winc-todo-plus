@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.3.0)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BINARY: winc-todo-plus
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - id: name
+        env:
+          INPUT: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          name="${INPUT:-$REF_NAME}"
+          case "$name" in
+            v?*) ;;
+            *) echo "Tag must start with v (e.g. v0.3.0): $name" >&2; exit 1 ;;
+          esac
+          case "$name" in
+            *[!0-9A-Za-z._-]*) echo "Tag contains unsupported characters: $name" >&2; exit 1 ;;
+          esac
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            selftest: true
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            selftest: false
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            selftest: true
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            selftest: true
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            selftest: true
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            selftest: true
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}" --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.0
+          fi
+          cargo build --release --target "$TARGET"
+      - name: Stage binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
+          mkdir -p stage
+          cp "target/$TARGET/release/$BINARY$ext" "stage/$BINARY$ext"
+          if [ "$RUNNER_OS" != Windows ]; then
+            chmod +x "stage/$BINARY$ext"
+          fi
+      - name: Self-test
+        if: matrix.selftest
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
+          "./stage/$BINARY$ext" --selftest
+      - name: Package ZIP
+        env:
+          TARGET_NAME: ${{ matrix.name }}
+        run: |
+          mkdir -p dist
+          root="$PWD"
+          zip="$root/dist/$BINARY-$TARGET_NAME.zip"
+          if [ "$RUNNER_OS" = Windows ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath '$zip'"
+          else
+            (cd stage && zip -q -r "$zip" .)
+            unzip -Z "$zip" "$BINARY" | grep -q '^-rwx' || {
+              echo "$zip does not preserve executable bit on $BINARY" >&2
+              exit 1
+            }
+          fi
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zip-*
+          path: dist
+          merge-multiple: true
+      - name: Generate binaries.json manifest snippet
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.tag.outputs.name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          targets = [
+              "macos-arm64",
+              "macos-x64",
+              "linux-arm64",
+              "linux-x64",
+              "windows-arm64",
+              "windows-x64",
+          ]
+          binaries = {}
+          for t in targets:
+              filename = f"winc-todo-plus-{t}.zip"
+              path = os.path.join("dist", filename)
+              with open(path, "rb") as f:
+                  data = f.read()
+              binaries[t] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": len(data),
+              }
+
+          out_path = os.path.join("dist", "binaries.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(binaries, f, indent=2)
+              f.write("\n")
+          print(json.dumps(binaries, indent=2))
+          PY
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip dist/binaries.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$TAG" dist/*.zip dist/binaries.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes
+          fi

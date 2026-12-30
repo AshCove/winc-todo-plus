@@ -1,0 +1,302 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "ashcove.todo-plus",
+  "name": "%plugin.name%",
+  "description": "%plugin.description%",
+  "version": "0.3.0",
+  "winc": ">=0.4.0",
+  "license": "MIT",
+  "categories": ["tools"],
+  "permissions": [
+    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-todo-plus" },
+    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-todo-plus.exe" },
+    { "kind": "file", "scope": "workspace" },
+    "edit",
+    "projects"
+  ],
+  "main": {
+    "command": {
+      "macos": "${plugin:dir}/.winc-bin/winc-todo-plus",
+      "linux": "${plugin:dir}/.winc-bin/winc-todo-plus",
+      "windows": "${plugin:dir}/.winc-bin/winc-todo-plus.exe"
+    },
+    "platforms": ["macos", "linux", "windows"],
+    "documents": ["todo"],
+    "completion": {
+      "languages": ["todo"],
+      "triggerCharacters": ["@"]
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "todo",
+        "name": "Todo",
+        "extensions": ["todo", "todos", "task", "tasks", "taskpaper"],
+        "fileNames": ["TODO", "todolist.txt"],
+        "grammar": "syntax/todo.syntax",
+        "lineComments": ["//"],
+        "indentUnit": "  "
+      }
+    ],
+    "pages": [
+      {
+        "id": "sidebar",
+        "title": "%page.sidebar.title%",
+        "where": "sidebar",
+        "icon": "winc:checklist"
+      },
+      {
+        "id": "overview",
+        "title": "%page.overview.title%",
+        "where": "tab",
+        "icon": "winc:layers"
+      }
+    ],
+    "settings": [
+      {
+        "key": "file.name",
+        "title": "%setting.file.name.title%",
+        "description": "%setting.file.name.description%",
+        "type": "string",
+        "default": "TODO"
+      },
+      {
+        "key": "indentation",
+        "title": "%setting.indentation.title%",
+        "description": "%setting.indentation.description%",
+        "type": "choice",
+        "options": ["2 spaces", "4 spaces", "tab"],
+        "default": "2 spaces"
+      },
+      {
+        "key": "symbols.box",
+        "title": "%setting.symbols.box.title%",
+        "description": "%setting.symbols.box.description%",
+        "type": "string",
+        "default": "☐"
+      },
+      {
+        "key": "symbols.done",
+        "title": "%setting.symbols.done.title%",
+        "description": "%setting.symbols.done.description%",
+        "type": "string",
+        "default": "✔"
+      },
+      {
+        "key": "symbols.cancelled",
+        "title": "%setting.symbols.cancelled.title%",
+        "description": "%setting.symbols.cancelled.description%",
+        "type": "string",
+        "default": "✘"
+      },
+      {
+        "key": "timekeeping.enabled",
+        "title": "%setting.timekeeping.enabled.title%",
+        "description": "%setting.timekeeping.enabled.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "statistics.enabled",
+        "title": "%setting.statistics.enabled.title%",
+        "description": "%setting.statistics.enabled.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "decorations.gutterIcons",
+        "title": "%setting.decorations.gutterIcons.title%",
+        "description": "%setting.decorations.gutterIcons.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "files.showFinished",
+        "title": "%setting.files.showFinished.title%",
+        "description": "%setting.files.showFinished.description%",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "embedded.enabled",
+        "title": "%setting.embedded.enabled.title%",
+        "description": "%setting.embedded.enabled.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "embedded.tags",
+        "title": "%setting.embedded.tags.title%",
+        "description": "%setting.embedded.tags.description%",
+        "type": "string",
+        "default": "TODO,FIXME,HACK,BUG"
+      },
+      {
+        "key": "projects.hideEmpty",
+        "title": "%setting.projects.hideEmpty.title%",
+        "description": "%setting.projects.hideEmpty.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "projects.hideDone",
+        "title": "%setting.projects.hideDone.title%",
+        "description": "%setting.projects.hideDone.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "projects.openInNewWindow",
+        "title": "%setting.projects.openInNewWindow.title%",
+        "description": "%setting.projects.openInNewWindow.description%",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "cmd+enter",
+        "command": "main:ashcove.todo-plus.toggle-box",
+        "language": "todo",
+        "platforms": ["macos"]
+      },
+      {
+        "key": "ctrl+enter",
+        "command": "main:ashcove.todo-plus.toggle-box",
+        "language": "todo",
+        "platforms": ["linux", "windows"]
+      },
+      {
+        "key": "alt+enter",
+        "command": "main:ashcove.todo-plus.toggle-box",
+        "language": "todo"
+      },
+      {
+        "key": "alt+s",
+        "command": "main:ashcove.todo-plus.toggle-start",
+        "language": "todo"
+      },
+      {
+        "key": "alt+d",
+        "command": "main:ashcove.todo-plus.toggle-done",
+        "language": "todo"
+      },
+      {
+        "key": "alt+c",
+        "command": "main:ashcove.todo-plus.toggle-cancelled",
+        "language": "todo"
+      },
+      {
+        "key": "shift+cmd+a",
+        "command": "main:ashcove.todo-plus.archive",
+        "language": "todo",
+        "platforms": ["macos"]
+      },
+      {
+        "key": "shift+ctrl+a",
+        "command": "main:ashcove.todo-plus.archive",
+        "language": "todo",
+        "platforms": ["linux", "windows"]
+      },
+      {
+        "key": "alt+shift+s",
+        "command": "main:ashcove.todo-plus.sort-priority",
+        "language": "todo"
+      },
+      {
+        "key": "alt+shift+t",
+        "command": "main:ashcove.todo-plus.open-todo"
+      },
+      {
+        "key": "alt+shift+p",
+        "command": "page:ashcove.todo-plus.overview"
+      }
+    ],
+    "menus": [
+      {
+        "command": "main:ashcove.todo-plus.open-todo",
+        "where": ["project", "folder"],
+        "title": "%action.openTodo%"
+      },
+      {
+        "command": "page:ashcove.todo-plus.overview",
+        "where": ["project"],
+        "title": "%action.openOverview%"
+      },
+      {
+        "command": "main:ashcove.todo-plus.toggle-box",
+        "where": ["editor", "selection"],
+        "title": "%action.toggleBox%",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.toggle-start",
+        "where": ["editor", "selection"],
+        "title": "%action.toggleStart%",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.toggle-done",
+        "where": ["editor", "selection"],
+        "title": "%action.toggleDone%",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.toggle-cancelled",
+        "where": ["editor", "selection"],
+        "title": "%action.toggleCancelled%",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.sort-priority",
+        "where": ["editor"],
+        "title": "%action.sortPriority%",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.archive",
+        "where": ["editor"],
+        "title": "%action.archive%",
+        "when": { "languages": ["todo"] }
+      }
+    ],
+    "buttons": [
+      {
+        "command": "main:ashcove.todo-plus.toggle-start",
+        "where": "toolbar",
+        "title": "%action.toggleStart%",
+        "icon": "winc:run",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.toggle-done",
+        "where": "toolbar",
+        "title": "%action.toggleDone%",
+        "icon": "winc:check",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.archive",
+        "where": "toolbar",
+        "title": "%action.archive%",
+        "icon": "winc:archive",
+        "when": { "languages": ["todo"] }
+      },
+      {
+        "command": "main:ashcove.todo-plus.open-todo",
+        "where": "sidebar",
+        "title": "%action.openTodo%",
+        "icon": "winc:checklist"
+      },
+      {
+        "command": "page:ashcove.todo-plus.overview",
+        "where": "tabBar",
+        "title": "%action.openOverview%",
+        "icon": "winc:layers"
+      }
+    ]
+  }
+}

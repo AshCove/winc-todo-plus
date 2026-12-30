@@ -1,0 +1,4 @@
+/target/
+plugins/todo-plus/.winc-bin/
+*.zip
+.DS_Store

@@ -1,0 +1,37 @@
+# Todo+ / Todo++ plain-text syntax
+language todo
+name Todo
+extensions todo todos task tasks taskpaper
+comment line "//"
+indent-unit "  "
+
+mode code
+  /^[ \t]*\/\/.*/   comment
+  /^[ \t]*Archive:[ \t]*$/   keyword
+  /^[ \t]*(?:✔|✓|☑|\[[xX+]\])/   inserted push done
+  /^[ \t]*(?:✘|\[-\])/   deleted push cancelled
+  /^[ \t]*(?:☐|□|❑|❍|▪|▫|\[ ?\])/   operator
+  /^[ \t]*[^ \t\r\n\[\-\+xX@:\xe2][^:\r\n]*:[ \t]*$/   heading
+  /@critical\b/   deleted
+  /@(?:high|today|doing)\b/   warning
+  /@started\([^)\r\n]*\)/   warning
+  /@(?:done|lasted)\([^)\r\n]*\)/   inserted
+  /@cancelled\([^)\r\n]*\)/   deleted
+  /@est\([^)\r\n]*\)/   number
+  /@(?:low|project)\b(?:\([^)\r\n]*\))?/   decorator
+  /@[A-Za-z0-9_\-]+(?:\([^)\r\n]*\))?/   decorator
+  /`[^`\r\n]+`/   string
+  /\*\*[^*\r\n]+\*\*/   strong
+  /~~[^~\r\n]+~~/   emphasis
+  /https?:\/\/[^\s)]+/   link
+  /[ \t]+/   skip
+
+mode done kind comment eol-pop
+  /@(?:done|lasted)\([^)\r\n]*\)/   inserted
+  /@[A-Za-z0-9_\-]+(?:\([^)\r\n]*\))?/   comment
+  /[^\r\n@]+/   comment
+
+mode cancelled kind comment eol-pop
+  /@(?:cancelled|lasted)\([^)\r\n]*\)/   deleted
+  /@[A-Za-z0-9_\-]+(?:\([^)\r\n]*\))?/   comment
+  /[^\r\n@]+/   comment

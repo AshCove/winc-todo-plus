@@ -1,0 +1,223 @@
+use chrono::NaiveDateTime;
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::parser::{LineKind, ParsedDoc, TaskState};
+use crate::time_util::{compute_lasted, format_duration_secs};
+
+/// Builds the `winc/setDecorations` payload for a parsed `.todo` document.
+pub fn build_decorations(
+    document_id: u64,
+    revision: u64,
+    doc: &ParsedDoc,
+    config: &Config,
+    now: NaiveDateTime,
+    zh: bool,
+) -> Value {
+    let mut items = Vec::new();
+
+    for line in &doc.lines {
+        let line_1based = line.index + 1;
+        match &line.kind {
+            LineKind::Project {
+                in_archive: false, ..
+            } if config.statistics_enabled => {
+                if let Some(stats) = doc.project_stats_at(line.index)
+                    && stats.total() > 0
+                {
+                    let mut text = format!(
+                        "{}/{} ({}%)",
+                        stats.finished(),
+                        stats.total(),
+                        stats.percentage()
+                    );
+                    if stats.remaining_est_secs > 0 {
+                        text.push_str(&format!(
+                            " · est {}",
+                            format_duration_secs(stats.remaining_est_secs)
+                        ));
+                    }
+                    let color = if stats.open == 0 { "added" } else { "muted" };
+                    let tooltip = if zh {
+                        format!(
+                            "未完成 {} · 已完成 {} · 已取消 {}",
+                            stats.open, stats.done, stats.cancelled
+                        )
+                    } else {
+                        format!(
+                            "Open: {} · Done: {} · Cancelled: {}",
+                            stats.open, stats.done, stats.cancelled
+                        )
+                    };
+                    items.push(json!({
+                        "line": line_1based,
+                        "text": text,
+                        "color": color,
+                        "tooltip": tooltip
+                    }));
+                }
+            }
+            LineKind::Task(task) if !task.in_archive => {
+                let mut note = serde_json::Map::new();
+                note.insert("line".into(), json!(line_1based));
+
+                let mut has_content = false;
+
+                if task.is_doing() {
+                    let elapsed = task
+                        .started_raw()
+                        .and_then(|s| compute_lasted(s, now))
+                        .map_or_else(
+                            || {
+                                if zh {
+                                    "进行中".to_owned()
+                                } else {
+                                    "doing".to_owned()
+                                }
+                            },
+                            |d| format!("▶ {d}"),
+                        );
+                    note.insert("text".into(), json!(elapsed));
+                    note.insert("color".into(), json!("warning"));
+                    has_content = true;
+                } else if task.is_critical_unstarted() {
+                    note.insert("text".into(), json!(if zh { "高优" } else { "critical" }));
+                    note.insert("color".into(), json!("deleted"));
+                    has_content = true;
+                }
+
+                if config.gutter_icons {
+                    let (icon, gutter_color) = match task.state {
+                        TaskState::Done => ("winc:check", "added"),
+                        TaskState::Cancelled => ("winc:stop", "deleted"),
+                        TaskState::Open if task.is_doing() => ("winc:run", "warning"),
+                        TaskState::Open => ("winc:task", "muted"),
+                    };
+                    note.insert("id".into(), json!(format!("task-{line_1based}")));
+                    note.insert("icon".into(), json!(icon));
+                    if !note.contains_key("color") {
+                        note.insert("color".into(), json!(gutter_color));
+                    }
+                    note.insert(
+                        "tooltip".into(),
+                        json!(if zh {
+                            "点击切换任务状态"
+                        } else {
+                            "Click to change task state"
+                        }),
+                    );
+                    note.insert(
+                        "menu".into(),
+                        json!([
+                            {
+                                "id": "toggle-done",
+                                "title": if zh { "标记完成 / 重新打开 (Alt+D)" } else { "Toggle Done (Alt+D)" },
+                                "icon": "winc:check"
+                            },
+                            {
+                                "id": "toggle-start",
+                                "title": if zh { "开始 / 停止计时 (Alt+S)" } else { "Toggle Start (Alt+S)" },
+                                "icon": "winc:run"
+                            },
+                            {
+                                "id": "toggle-cancelled",
+                                "title": if zh { "标记取消 (Alt+C)" } else { "Toggle Cancelled (Alt+C)" },
+                                "icon": "winc:stop"
+                            }
+                        ]),
+                    );
+                    has_content = true;
+                }
+
+                if has_content {
+                    items.push(Value::Object(note));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    json!({
+        "document": document_id,
+        "revision": revision,
+        "items": items
+    })
+}
+
+/// Builds the `winc/setColors` semantic color overlay for a parsed `.todo` document.
+///
+/// Only uses token names accepted by Winc's `lsp::token_kind()` so none are dropped,
+/// complementing `syntax/todo.syntax` (which already provides `heading`, `inserted`,
+/// `deleted`, and `warning` colors).
+///
+/// Token indices:
+/// 0=comment, 1=keyword, 2=string, 3=macro, 4=number, 5=decorator, 6=operator
+pub fn build_colors(document_id: u64, revision: u64, doc: &ParsedDoc) -> Value {
+    const KINDS: &[&str] = &[
+        "comment",
+        "keyword",
+        "string",
+        "macro",
+        "number",
+        "decorator",
+        "operator",
+    ];
+    let mut data: Vec<usize> = Vec::new();
+
+    for line in &doc.lines {
+        let line_1based = line.index + 1;
+        let total_chars = line.raw.chars().count();
+        if total_chars == 0 {
+            continue;
+        }
+
+        match &line.kind {
+            LineKind::Project {
+                in_archive: true, ..
+            } => {
+                data.extend([line_1based, 1, total_chars, 0]);
+            }
+            LineKind::Task(task) => {
+                let indent_chars = task.indent_str.chars().count();
+                let sym_chars = task.symbol.chars().count();
+                let sym_col = indent_chars + 1;
+                let after_sym = sym_col + sym_chars;
+
+                match task.state {
+                    TaskState::Done | TaskState::Cancelled => {
+                        // Dim task text while letting `.syntax` keep the leading symbol
+                        // and trailing @done/@cancelled/@lasted tags accented.
+                        let dim_end = task
+                            .tags
+                            .iter()
+                            .find(|t| {
+                                matches!(
+                                    t.name.to_ascii_lowercase().as_str(),
+                                    "done" | "cancelled" | "lasted"
+                                )
+                            })
+                            .map_or(total_chars + 1, |t| t.start_char + 1);
+                        if after_sym < dim_end {
+                            data.extend([line_1based, after_sym, dim_end - after_sym, 0]);
+                        }
+                    }
+                    TaskState::Open => {
+                        // If a user configured a custom box symbol not in todo.syntax (e.g. `-`),
+                        // ensure it still gets colored as an operator.
+                        if task.symbol == "-" || task.symbol == ">" || task.symbol == "*" {
+                            data.extend([line_1based, sym_col, sym_chars, 6]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    json!({
+        "document": document_id,
+        "revision": revision,
+        "kinds": KINDS,
+        "data": data
+    })
+}

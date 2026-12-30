@@ -1,0 +1,25 @@
+# Todo++ for Winc
+
+Plain-text `.todo` / `TODO` / `.taskpaper` task manager for [Winc](https://github.com/DEEIX-AI/Winc), combining **Todo+**, **Todo++**, and **Projects+ Todo+** workflows into a single fast native Rust plugin.
+
+## Features
+
+- **Syntax Highlighting**: `.todo`, `.todos`, `.task`, `.tasks`, `.taskpaper`, `TODO`, `todolist.txt` with dimmed done/cancelled bodies and accented symbols/tags.
+- **Keyboard Shortcuts**:
+  - `Cmd/Ctrl + Enter` or `Alt + Enter`: Toggle Box (`☐`) with smart indentation inheritance
+  - `Alt + S`: Toggle Start (`@started(YY-MM-DD HH:MM)`)
+  - `Alt + D`: Toggle Done (`✔` + `@done(...)` + auto `@lasted(...)`)
+  - `Alt + C`: Toggle Cancelled (`✘` + `@cancelled(...)`)
+  - `Alt + Shift + S`: Sort tasks by priority (`Doing` → `@critical` → `@high`/`@today` → normal → `@low` → done → cancelled)
+  - `Shift + Cmd/Ctrl + A`: Archive finished items under `Archive:` with `@project(...)`
+  - `Alt + Shift + T`: Open or create the workspace's `TODO` file
+  - `Alt + Shift + P`: Open **Todo++ Projects Overview** tab
+- **4-Tab Todo++ Sidebar**: `Doing`, `Critical`, `Files` (full workspace auto-discovery), and `Code` (embedded `// TODO`, `// FIXME`, `// HACK`, `// BUG` scanner with active-file-only filter).
+- **Cross-Project Overview Tab**: Bird's-eye view across all your recent local Winc projects (`Projects`, `All Doing`, `All Critical`) with one-click jump or open-in-new-window.
+- **Inline Stats, Gutter Menu, Timer & Tag Completion**: Inline project completion & `@est(...)` stats, clickable gutter status menu, live status bar timer, and `@` tag autocomplete.
+
+## Data & Privacy Disclosure
+
+- **Read**: Reads `.todo` / `TODO` / `.taskpaper` files and text source files (for embedded `TODO` comments) inside your open Winc workspace. When you open **Projects Overview** (with the `projects` permission approved), it reads `.todo` files inside local project directories listed by Winc's recent/open projects API.
+- **Write**: Modifies only the active `.todo` document in Winc when you trigger an edit action, or creates a starter `TODO` file in the workspace root when you explicitly invoke `Todo: Open or Create TODO`.
+- **Network**: None. This plugin performs zero network requests and never sends any data to external services.

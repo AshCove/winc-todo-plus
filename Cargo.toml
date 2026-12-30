@@ -1,0 +1,19 @@
+[package]
+name = "winc-todo-plus"
+version = "0.3.0"
+edition = "2024"
+description = "Todo+ / Todo++ plain-text task manager plugin for Winc"
+license = "MIT"
+
+[[bin]]
+name = "winc-todo-plus"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
