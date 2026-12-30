@@ -8,11 +8,22 @@
   "version": "0.3.0",
   "winc": ">=0.4.0",
   "license": "MIT",
-  "categories": ["tools"],
+  "categories": [
+    "tools"
+  ],
   "permissions": [
-    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-todo-plus" },
-    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-todo-plus.exe" },
-    { "kind": "file", "scope": "workspace" },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-todo-plus"
+    },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-todo-plus.exe"
+    },
+    {
+      "kind": "file",
+      "scope": "workspace"
+    },
     "edit",
     "projects"
   ],
@@ -22,11 +33,53 @@
       "linux": "${plugin:dir}/.winc-bin/winc-todo-plus",
       "windows": "${plugin:dir}/.winc-bin/winc-todo-plus.exe"
     },
-    "platforms": ["macos", "linux", "windows"],
-    "documents": ["todo"],
+    "platforms": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "documents": [
+      "todo"
+    ],
     "completion": {
-      "languages": ["todo"],
-      "triggerCharacters": ["@"]
+      "languages": [
+        "todo"
+      ],
+      "triggerCharacters": [
+        "@"
+      ]
+    },
+    "binaries": {
+      "macos-arm64": {
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.0/winc-todo-plus-macos-arm64.zip",
+        "sha256": "9a42f58dd291fcf736ec1176863591b9bf9d4ec2ab1fb6790eb8ff01c1133afc",
+        "size": 390446
+      },
+      "macos-x64": {
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.0/winc-todo-plus-macos-x64.zip",
+        "sha256": "a5924a254a22c503dc0b2c323f38c9fe5792482a38d108e3c2c5eb9fc8a40f1b",
+        "size": 415736
+      },
+      "linux-arm64": {
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.0/winc-todo-plus-linux-arm64.zip",
+        "sha256": "566dc655c59db96da17aa384fbc330a6325588acb4be001dcf369b326126058a",
+        "size": 403017
+      },
+      "linux-x64": {
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.0/winc-todo-plus-linux-x64.zip",
+        "sha256": "439a84f27d83108daf8dde87ea4e73f209d4b874392978b95b2284d7aa045a94",
+        "size": 431871
+      },
+      "windows-arm64": {
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.0/winc-todo-plus-windows-arm64.zip",
+        "sha256": "f912db9cdef6a61a9372391813b102732502a8b9a7c94bf733235bc1b8a887fd",
+        "size": 341967
+      },
+      "windows-x64": {
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.0/winc-todo-plus-windows-x64.zip",
+        "sha256": "69f09ce8751c43d69c8a2cb8896b5dfd65633395e8a4ff5a99b4962935306b0e",
+        "size": 361532
+      }
     }
   },
   "contributes": {
@@ -34,10 +87,21 @@
       {
         "id": "todo",
         "name": "Todo",
-        "extensions": ["todo", "todos", "task", "tasks", "taskpaper"],
-        "fileNames": ["TODO", "todolist.txt"],
+        "extensions": [
+          "todo",
+          "todos",
+          "task",
+          "tasks",
+          "taskpaper"
+        ],
+        "fileNames": [
+          "TODO",
+          "todolist.txt"
+        ],
         "grammar": "syntax/todo.syntax",
-        "lineComments": ["//"],
+        "lineComments": [
+          "//"
+        ],
         "indentUnit": "  "
       }
     ],
@@ -68,7 +132,11 @@
         "title": "%setting.indentation.title%",
         "description": "%setting.indentation.description%",
         "type": "choice",
-        "options": ["2 spaces", "4 spaces", "tab"],
+        "options": [
+          "2 spaces",
+          "4 spaces",
+          "tab"
+        ],
         "default": "2 spaces"
       },
       {
@@ -161,13 +229,18 @@
         "key": "cmd+enter",
         "command": "main:ashcove.todo-plus.toggle-box",
         "language": "todo",
-        "platforms": ["macos"]
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "ctrl+enter",
         "command": "main:ashcove.todo-plus.toggle-box",
         "language": "todo",
-        "platforms": ["linux", "windows"]
+        "platforms": [
+          "linux",
+          "windows"
+        ]
       },
       {
         "key": "alt+enter",
@@ -193,13 +266,18 @@
         "key": "shift+cmd+a",
         "command": "main:ashcove.todo-plus.archive",
         "language": "todo",
-        "platforms": ["macos"]
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "shift+ctrl+a",
         "command": "main:ashcove.todo-plus.archive",
         "language": "todo",
-        "platforms": ["linux", "windows"]
+        "platforms": [
+          "linux",
+          "windows"
+        ]
       },
       {
         "key": "alt+shift+s",
@@ -218,49 +296,94 @@
     "menus": [
       {
         "command": "main:ashcove.todo-plus.open-todo",
-        "where": ["project", "folder"],
+        "where": [
+          "project",
+          "folder"
+        ],
         "title": "%action.openTodo%"
       },
       {
         "command": "page:ashcove.todo-plus.overview",
-        "where": ["project"],
+        "where": [
+          "project"
+        ],
         "title": "%action.openOverview%"
       },
       {
         "command": "main:ashcove.todo-plus.toggle-box",
-        "where": ["editor", "selection"],
+        "where": [
+          "editor",
+          "selection"
+        ],
         "title": "%action.toggleBox%",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.toggle-start",
-        "where": ["editor", "selection"],
+        "where": [
+          "editor",
+          "selection"
+        ],
         "title": "%action.toggleStart%",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.toggle-done",
-        "where": ["editor", "selection"],
+        "where": [
+          "editor",
+          "selection"
+        ],
         "title": "%action.toggleDone%",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.toggle-cancelled",
-        "where": ["editor", "selection"],
+        "where": [
+          "editor",
+          "selection"
+        ],
         "title": "%action.toggleCancelled%",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.sort-priority",
-        "where": ["editor"],
+        "where": [
+          "editor"
+        ],
         "title": "%action.sortPriority%",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.archive",
-        "where": ["editor"],
+        "where": [
+          "editor"
+        ],
         "title": "%action.archive%",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       }
     ],
     "buttons": [
@@ -269,21 +392,33 @@
         "where": "toolbar",
         "title": "%action.toggleStart%",
         "icon": "winc:run",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.toggle-done",
         "where": "toolbar",
         "title": "%action.toggleDone%",
         "icon": "winc:check",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.archive",
         "where": "toolbar",
         "title": "%action.archive%",
         "icon": "winc:archive",
-        "when": { "languages": ["todo"] }
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
       },
       {
         "command": "main:ashcove.todo-plus.open-todo",
