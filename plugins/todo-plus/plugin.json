@@ -422,7 +422,7 @@
       },
       {
         "command": "main:ashcove.todo-plus.open-todo",
-        "where": "sidebar",
+        "where": "statusBar",
         "title": "%action.openTodo%",
         "icon": "winc:checklist"
       },
