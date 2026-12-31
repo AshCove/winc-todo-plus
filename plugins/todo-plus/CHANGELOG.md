@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+- Completion: only provide `@` tag completions when the cursor follows a standalone `@` prefix, and return an explicit replace range covering `@...` so normal words are never modified and `@hi` never becomes `@@high`.
+- Performance: update Projects Overview incrementally for only the edited/changed `.todo` file instead of rescanning up to 32 projects on every edit.
+- Archive safety: keep finished parent tasks intact when they still have unfinished subtasks so open subtasks never disappear from views.
+- Safer `Alt+Shift+T`: scope `Alt+Shift+T` to `.todo` files (keeping status bar, sidebar, and project/folder menu entrypoints global) and prompt via Winc's quick pick before atomically creating a new `TODO` file when none exists.
+- Keybindings: switch Archive shortcut from `Shift+Cmd+A` / `Ctrl+Shift+A` to `Alt+A` to avoid overriding built-in Winc keymap shortcuts.
+- Code tab clarity: display an explicit truncation notice (and `+` count badge) whenever workspace code scanning stops at the 2,000-file or 500-match limit.
+
 ## 0.3.0
 
 - Phase 3: Cross-project bird's-eye overview tab (`Todo++ Projects Overview`, `Alt+Shift+P`, tabBar button) powered by Winc's `winc/getProjects` and `winc/openFolder`, with `Projects`, `All Doing`, and `All Critical` tabs plus hide-empty / hide-finished / open-in-new-window toggles.

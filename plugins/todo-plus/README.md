@@ -11,8 +11,8 @@ Plain-text `.todo` / `TODO` / `.taskpaper` task manager for [Winc](https://githu
   - `Alt + D`: Toggle Done (`✔` + `@done(...)` + auto `@lasted(...)`)
   - `Alt + C`: Toggle Cancelled (`✘` + `@cancelled(...)`)
   - `Alt + Shift + S`: Sort tasks by priority (`Doing` → `@critical` → `@high`/`@today` → normal → `@low` → done → cancelled)
-  - `Shift + Cmd/Ctrl + A`: Archive finished items under `Archive:` with `@project(...)`
-  - `Alt + Shift + T`: Open or create the workspace's `TODO` file
+  - `Alt + A`: Archive finished items under `Archive:` with `@project(...)` (preserves finished parents that still have unfinished subtasks)
+  - `Alt + Shift + T` (in `.todo` files, or via status bar / sidebar / project menu): Open the workspace's `TODO` file (prompts for confirmation before creating one when none exists)
   - `Alt + Shift + P`: Open **Todo++ Projects Overview** tab
 - **4-Tab Todo++ Sidebar**: `Doing`, `Critical`, `Files` (full workspace auto-discovery), and `Code` (embedded `// TODO`, `// FIXME`, `// HACK`, `// BUG` scanner with active-file-only filter).
 - **Cross-Project Overview Tab**: Bird's-eye view across all your recent local Winc projects (`Projects`, `All Doing`, `All Critical`) with one-click jump or open-in-new-window.
@@ -21,5 +21,5 @@ Plain-text `.todo` / `TODO` / `.taskpaper` task manager for [Winc](https://githu
 ## Data & Privacy Disclosure
 
 - **Read**: Reads `.todo` / `TODO` / `.taskpaper` files and text source files (for embedded `TODO` comments) inside your open Winc workspace. When you open **Projects Overview** (with the `projects` permission approved), it reads `.todo` files inside local project directories listed by Winc's recent/open projects API.
-- **Write**: Modifies only the active `.todo` document in Winc when you trigger an edit action, or creates a starter `TODO` file in the workspace root when you explicitly invoke `Todo: Open or Create TODO`.
+- **Write**: Modifies only the active `.todo` document in Winc when you trigger an edit action, or creates a starter `TODO` file in the workspace root only after you explicitly confirm creation via `Todo: Open or Create TODO`.
 - **Network**: None. This plugin performs zero network requests and never sends any data to external services.

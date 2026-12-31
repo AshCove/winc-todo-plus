@@ -20,6 +20,15 @@ pub enum Incoming {
         method: String,
         params: Value,
     },
+    Response {
+        id: u64,
+        result: Option<Value>,
+        error: Option<Value>,
+    },
+    EmbeddedScanComplete {
+        generation: u64,
+        result: crate::embedded::EmbeddedScanResult,
+    },
     Tick,
     Exit,
 }
@@ -93,10 +102,11 @@ impl Host {
         }));
     }
 
-    /// Sends a JSON-RPC request without blocking for the response (e.g. `winc/watchFiles`).
-    pub fn request_async(&self, method: &str, params: Value) {
+    /// Sends a JSON-RPC request without blocking for the response (e.g. `winc/watchFiles`, `winc/showPick`).
+    /// Returns the assigned request ID when sent so the caller can match `Incoming::Response`.
+    pub fn request_async(&self, method: &str, params: Value) -> Option<u64> {
         if self.is_closed() {
-            return;
+            return None;
         }
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         self.send_value(&json!({
@@ -104,7 +114,8 @@ impl Host {
             "id": id,
             "method": method,
             "params": params
-        }));
+        }))
+        .then_some(id)
     }
 
     pub fn respond(&self, id: Value, result: Value) {
@@ -164,16 +175,16 @@ impl Host {
         }
     }
 
-    fn resolve_reply(&self, msg: Value) {
+    fn resolve_reply(&self, msg: &Value) -> bool {
         let Some(id) = msg.get("id").and_then(Value::as_u64) else {
-            return;
+            return false;
         };
         let waiter = {
             let mut pending = self.shared.pending.lock().unwrap();
             pending.remove(&id)
         };
         let Some(tx) = waiter else {
-            return;
+            return false;
         };
         if let Some(err) = msg.get("error")
             && !err.is_null()
@@ -182,6 +193,7 @@ impl Host {
         } else {
             let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
         }
+        true
     }
 
     /// Spawns a background reader thread on `input`, forwarding requests/notifications to `tx`.
@@ -199,7 +211,20 @@ impl Host {
                     .map(ToOwned::to_owned);
                 match method {
                     None => {
-                        host.resolve_reply(msg);
+                        if !host.resolve_reply(&msg)
+                            && let Some(id) = msg.get("id").and_then(Value::as_u64)
+                        {
+                            let error = msg.get("error").filter(|e| !e.is_null()).cloned();
+                            let result = if error.is_some() {
+                                None
+                            } else {
+                                Some(msg.get("result").cloned().unwrap_or(Value::Null))
+                            };
+                            if tx.send(Incoming::Response { id, result, error }).is_err() {
+                                host.shutdown();
+                                return;
+                            }
+                        }
                     }
                     Some(m) if m == "winc/exit" => {
                         let _ = tx.send(Incoming::Exit);

@@ -1,21 +1,31 @@
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::thread;
 use std::time::Duration;
 
-use crate::actions::{TodoAction, apply_action};
+use crate::actions::{TodoAction, apply_action, archive_finished_with_report};
 use crate::config::Config;
 use crate::decorations::{build_colors, build_decorations};
 use crate::embedded::{
-    EmbeddedFile, scan_text_for_embedded, scan_workspace_embedded, should_scan_code_file,
+    EmbeddedFile, EmbeddedScanResult, MAX_SCANNED_FILES, MAX_TOTAL_MATCHES, read_bounded_code_file,
+    scan_text_for_embedded, scan_workspace_embedded, scan_workspace_embedded_cancellable,
+    should_scan_code_file,
 };
 use crate::parser::{LineKind, ParsedDoc, TaskItem, TaskState};
-use crate::projects::{ProjectInfo, ProjectTodoBundle, parse_projects_list, scan_projects_todos};
-use crate::protocol::Host;
+use crate::projects::{
+    ProjectInfo, ProjectTodoBundle, belongs_to_project_todo, parse_projects_list,
+    reparse_project_bundles, scan_projects_todos, sort_project_bundles, sync_projects_bundles,
+    update_project_bundles_file,
+};
+use crate::protocol::{Host, Incoming};
 use crate::time_util::{compute_lasted, format_timestamp, now_local};
 use crate::workspace::{
-    DiskTodoFile, find_or_create_default_todo, is_todo_file, load_todo_file, relative_display,
+    DiskTodoFile, MAX_TODO_FILES, create_default_todo, default_todo_target, find_existing_todo,
+    is_todo_file, load_todo_file, normalize_path, normalize_path_str, relative_display,
     scan_todo_files,
 };
 
@@ -78,6 +88,7 @@ enum JumpAction {
 
 pub struct App {
     host: Host,
+    event_tx: Option<Sender<Incoming>>,
     config: Config,
     locale: String,
     workspace_root: Option<PathBuf>,
@@ -85,11 +96,21 @@ pub struct App {
     open_docs: HashMap<u64, TrackedDoc>,
     disk_todos: BTreeMap<String, DiskTodoFile>,
     embedded_files: Vec<EmbeddedFile>,
+    embedded_truncated_by_files: bool,
+    embedded_truncated_by_matches: bool,
+    embedded_scan_gen: u64,
+    embedded_worker_gen: Option<u64>,
+    embedded_scan_cancel: Option<Arc<AtomicBool>>,
+    embedded_rescan_queued: bool,
+    embedded_dirty: bool,
+    embedded_dirty_paths: BTreeSet<PathBuf>,
+    embedded_full_scan_count: usize,
     projects_list: Vec<ProjectInfo>,
     projects_bundles: Vec<ProjectTodoBundle>,
     projects_loaded: bool,
     active_doc: Option<u64>,
     active_file_path: Option<String>,
+    pending_create_pick: Option<(u64, PathBuf)>,
     sidebar_open: bool,
     sidebar_tab: usize,
     overview_open: bool,
@@ -107,7 +128,16 @@ pub struct App {
 }
 
 impl App {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(host: Host) -> Self {
+        Self::create(host, None)
+    }
+
+    pub fn with_event_tx(host: Host, tx: Sender<Incoming>) -> Self {
+        Self::create(host, Some(tx))
+    }
+
+    fn create(host: Host, event_tx: Option<Sender<Incoming>>) -> Self {
         let config = Config::default();
         let show_finished_in_files = config.files_show_finished;
         let overview_hide_empty = config.projects_hide_empty;
@@ -115,6 +145,7 @@ impl App {
         let overview_open_new_window = config.projects_open_new_window;
         Self {
             host,
+            event_tx,
             config,
             locale: "en-US".to_owned(),
             workspace_root: None,
@@ -122,11 +153,21 @@ impl App {
             open_docs: HashMap::new(),
             disk_todos: BTreeMap::new(),
             embedded_files: Vec::new(),
+            embedded_truncated_by_files: false,
+            embedded_truncated_by_matches: false,
+            embedded_scan_gen: 0,
+            embedded_worker_gen: None,
+            embedded_scan_cancel: None,
+            embedded_rescan_queued: false,
+            embedded_dirty: false,
+            embedded_dirty_paths: BTreeSet::new(),
+            embedded_full_scan_count: 0,
             projects_list: Vec::new(),
             projects_bundles: Vec::new(),
             projects_loaded: false,
             active_doc: None,
             active_file_path: None,
+            pending_create_pick: None,
             sidebar_open: false,
             sidebar_tab: 0,
             overview_open: false,
@@ -162,10 +203,10 @@ impl App {
     }
 
     fn is_in_current_workspace(&self, path: &str) -> bool {
-        let p = Path::new(path);
+        let p = normalize_path(Path::new(path));
         self.workspace_roots()
             .iter()
-            .any(|root| p.starts_with(root))
+            .any(|root| p.starts_with(normalize_path(root)))
     }
 
     pub fn handle_notification(&mut self, method: &str, params: Value) {
@@ -202,6 +243,103 @@ impl App {
             _ => {
                 self.host
                     .respond_error(id, -32601, &format!("unsupported method: {method}"));
+            }
+        }
+    }
+
+    pub fn handle_response(&mut self, id: u64, result: Option<Value>, error: Option<Value>) {
+        let Some((pending_id, target_path)) = self.pending_create_pick.take() else {
+            return;
+        };
+        if pending_id != id {
+            self.pending_create_pick = Some((pending_id, target_path));
+            return;
+        }
+        if let Some(err) = error {
+            let is_busy = err.get("code").and_then(Value::as_i64) == Some(-32008);
+            self.host.notify(
+                "winc/notify",
+                json!({
+                    "message": if is_busy {
+                        if self.is_zh() {
+                            "当前已有其他面板或输入框打开，请关闭后重试"
+                        } else {
+                            "Another picker or dialog is currently open; close it and try again"
+                        }
+                    } else if self.is_zh() {
+                        "当前工作区未找到 TODO 文件"
+                    } else {
+                        "No TODO file found in workspace"
+                    }
+                }),
+            );
+            return;
+        }
+        let picked = result
+            .as_ref()
+            .and_then(|v| v.get("index"))
+            .and_then(Value::as_u64);
+        if picked != Some(0) {
+            return;
+        }
+
+        let roots = self.workspace_roots();
+        let target_str = target_path.to_string_lossy().into_owned();
+        if !self.is_in_current_workspace(&target_str) {
+            return;
+        }
+        let existing: Vec<DiskTodoFile> = self.disk_todos.values().cloned().collect();
+        if let Some(found) = find_existing_todo(&roots, &self.config, &existing) {
+            self.execute_jump(&JumpAction::OpenFile {
+                path: found.to_string_lossy().into_owned(),
+                remote: None,
+                line: 1,
+                column: 1,
+            });
+            return;
+        }
+
+        match create_default_todo(&target_path, &self.config) {
+            Ok(created) => {
+                // Open immediately inside the fresh interaction window granted by winc/showPick.
+                self.execute_jump(&JumpAction::OpenFile {
+                    path: target_str,
+                    remote: None,
+                    line: 1,
+                    column: 1,
+                });
+                if created && let Some(loaded) = load_todo_file(&target_path, &roots, &self.config)
+                {
+                    let key = loaded.path.clone();
+                    if self.overview_open {
+                        let updated = update_project_bundles_file(
+                            &mut self.projects_bundles,
+                            &key,
+                            Some((&loaded.text, &loaded.parsed)),
+                        );
+                        if updated {
+                            self.render_overview();
+                        }
+                    }
+                    self.disk_todos.insert(key, loaded);
+                    self.refresh_status_and_badge();
+                    if self.sidebar_open {
+                        self.render_sidebar();
+                    }
+                }
+            }
+            Err(err) => {
+                self.host.notify(
+                    "winc/notify",
+                    json!({
+                        "level": "warning",
+                        "message": if self.is_zh() {
+                            format!("无法创建 TODO 文件：{err}")
+                        } else {
+                            err
+                        }
+                    }),
+                );
             }
         }
     }
@@ -258,9 +396,13 @@ impl App {
     fn on_settings_changed(&mut self, params: &Value) {
         let old_tags = self.config.embedded_tags.clone();
         let old_embedded = self.config.embedded_enabled;
+        let old_default_file = self.config.default_file_name.clone();
         if let Some(settings) = params.get("settings") {
             self.config.update_from_settings(settings);
             self.sync_toggles_from_config();
+        }
+        if old_default_file != self.config.default_file_name {
+            self.pending_create_pick = None;
         }
         for file in self.disk_todos.values_mut() {
             file.parsed = ParsedDoc::parse(&file.text, &self.config);
@@ -268,18 +410,20 @@ impl App {
         if old_tags != self.config.embedded_tags || old_embedded != self.config.embedded_enabled {
             self.rescan_embedded();
         }
-        if self.overview_open {
-            self.rescan_projects_bundles();
-        }
         self.reparse_open_docs();
+        if self.overview_open {
+            self.reparse_projects_bundles_in_memory();
+            self.render_overview();
+        }
     }
 
     fn on_workspace_changed(&mut self, params: &Value) {
         self.workspace_root = extract_local_path(params);
+        self.pending_create_pick = None;
         self.start_file_watch();
         self.rescan_workspace();
         if self.overview_open {
-            self.rescan_projects_bundles();
+            self.sync_workspace_into_overview();
         }
         self.refresh_status_and_badge();
         if self.sidebar_open {
@@ -296,10 +440,17 @@ impl App {
             .and_then(Value::as_array)
             .map(|list| list.iter().filter_map(extract_local_path).collect())
             .unwrap_or_default();
+        self.pending_create_pick = None;
         self.rescan_workspace();
+        if self.overview_open {
+            self.sync_workspace_into_overview();
+        }
         self.refresh_status_and_badge();
         if self.sidebar_open {
             self.render_sidebar();
+        }
+        if self.overview_open {
+            self.render_overview();
         }
     }
 
@@ -307,7 +458,10 @@ impl App {
         self.projects_list = parse_projects_list(params);
         self.projects_loaded = true;
         if self.overview_open {
-            self.rescan_projects_bundles();
+            let live_overrides = live_doc_overrides(&self.open_docs);
+            let existing = std::mem::take(&mut self.projects_bundles);
+            self.projects_bundles =
+                sync_projects_bundles(existing, &self.projects_list, &self.config, &live_overrides);
             self.render_overview();
         }
     }
@@ -324,14 +478,173 @@ impl App {
     }
 
     fn rescan_projects_bundles(&mut self) {
-        let mut live_overrides: HashMap<String, ParsedDoc> = HashMap::new();
-        for doc in self.open_docs.values() {
-            if let Some(p) = &doc.path {
-                live_overrides.insert(p.clone(), doc.parsed.clone());
-            }
-        }
+        let live_overrides = live_doc_overrides(&self.open_docs);
         self.projects_bundles =
             scan_projects_todos(&self.projects_list, &self.config, &live_overrides);
+    }
+
+    fn reparse_projects_bundles_in_memory(&mut self) {
+        let live_overrides = live_doc_overrides(&self.open_docs);
+        reparse_project_bundles(&mut self.projects_bundles, &self.config, &live_overrides);
+    }
+
+    fn update_overview_for_open_doc(&mut self, doc_id: u64) {
+        if !self.overview_open {
+            return;
+        }
+        let Some(doc) = self.open_docs.get(&doc_id) else {
+            return;
+        };
+        if doc.remote.is_some() {
+            return;
+        }
+        let Some(path) = doc.path.as_deref() else {
+            return;
+        };
+        if update_project_bundles_file(
+            &mut self.projects_bundles,
+            path,
+            Some((&doc.text, &doc.parsed)),
+        ) {
+            self.render_overview();
+        }
+    }
+
+    fn update_overview_for_disk_path(&mut self, path_str: &str) {
+        if !self.overview_open {
+            return;
+        }
+        let normalized = normalize_path_str(path_str);
+        // Prefer any live local open buffer for this path if one still exists.
+        if let Some(doc) = self
+            .open_docs
+            .values()
+            .find(|d| d.remote.is_none() && d.path.as_deref() == Some(normalized.as_str()))
+        {
+            if update_project_bundles_file(
+                &mut self.projects_bundles,
+                &normalized,
+                Some((&doc.text, &doc.parsed)),
+            ) {
+                self.render_overview();
+            }
+            return;
+        }
+
+        let updated_disk = if let Some(cached) = self.disk_todos.get(&normalized) {
+            Some(cached.clone())
+        } else {
+            let p = PathBuf::from(&normalized);
+            if p.is_file() {
+                load_todo_file(&p, &self.workspace_roots(), &self.config)
+            } else {
+                None
+            }
+        };
+
+        let updated_ref = updated_disk.as_ref().map(|f| (f.text.as_str(), &f.parsed));
+        if update_project_bundles_file(&mut self.projects_bundles, &normalized, updated_ref) {
+            self.render_overview();
+        }
+    }
+
+    fn sync_workspace_into_overview(&mut self) {
+        let roots: Vec<PathBuf> = self
+            .workspace_roots()
+            .into_iter()
+            .map(|r| normalize_path(&r))
+            .collect();
+        if roots.is_empty() || self.projects_bundles.is_empty() {
+            return;
+        }
+        let mut live_overrides: HashMap<String, (String, ParsedDoc)> = HashMap::new();
+        for doc in self.open_docs.values() {
+            if doc.remote.is_none()
+                && let Some(p) = &doc.path
+            {
+                live_overrides.insert(p.clone(), (doc.text.clone(), doc.parsed.clone()));
+            }
+        }
+        let disk_capped = self.disk_todos.len() >= MAX_TODO_FILES;
+        let mut changed = false;
+
+        for bundle in &mut self.projects_bundles {
+            let project_root = normalize_path(Path::new(&bundle.project.path));
+            let covered_subtrees: Vec<&PathBuf> = roots
+                .iter()
+                .filter(|r| project_root.starts_with(r.as_path()) || r.starts_with(&project_root))
+                .collect();
+            if covered_subtrees.is_empty() {
+                continue;
+            }
+
+            let mut by_path: BTreeMap<String, DiskTodoFile> = bundle
+                .files
+                .drain(..)
+                .filter(|f| {
+                    let fp = normalize_path(Path::new(&f.path));
+                    let in_covered = covered_subtrees.iter().any(|r| fp.starts_with(r.as_path()));
+                    // When workspace scan hit MAX_TODO_FILES, avoid dropping existing files blindly;
+                    // only drop files that no longer exist on disk.
+                    if !in_covered {
+                        true
+                    } else if disk_capped {
+                        fp.is_file()
+                    } else {
+                        false
+                    }
+                })
+                .map(|f| (f.path.clone(), f))
+                .collect();
+
+            for f in self.disk_todos.values() {
+                let fp = normalize_path(Path::new(&f.path));
+                if !fp.starts_with(&project_root) {
+                    continue;
+                }
+                let key = fp.to_string_lossy().into_owned();
+                let (text, parsed) = live_overrides
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| (f.text.clone(), f.parsed.clone()));
+                by_path.insert(
+                    key.clone(),
+                    DiskTodoFile {
+                        path: key,
+                        display: relative_display(&fp, std::slice::from_ref(&project_root)),
+                        text,
+                        parsed,
+                    },
+                );
+            }
+
+            // Preserve open local buffers belonging to this project even if absent from disk.
+            for (raw_path, (text, parsed)) in &live_overrides {
+                let fp = normalize_path(Path::new(raw_path));
+                let key = fp.to_string_lossy().into_owned();
+                if by_path.contains_key(&key) || !belongs_to_project_todo(&project_root, &fp) {
+                    continue;
+                }
+                by_path.insert(
+                    key.clone(),
+                    DiskTodoFile {
+                        path: key,
+                        display: relative_display(&fp, std::slice::from_ref(&project_root)),
+                        text: text.clone(),
+                        parsed: parsed.clone(),
+                    },
+                );
+            }
+
+            let mut files: Vec<DiskTodoFile> = by_path.into_values().collect();
+            files.sort_by(|a, b| a.display.cmp(&b.display));
+            bundle.files = files;
+            bundle.recompute_counts();
+            changed = true;
+        }
+        if changed {
+            sort_project_bundles(&mut self.projects_bundles);
+        }
     }
 
     fn on_files_changed(&mut self, params: &Value) {
@@ -339,22 +652,45 @@ impl App {
             .get("rescan")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let mut overview_changed = false;
         if rescan {
             self.rescan_workspace();
+            if self.overview_open {
+                self.sync_workspace_into_overview();
+                overview_changed = true;
+            }
         } else if let Some(files) = params.get("files").and_then(Value::as_array) {
             let roots = self.workspace_roots();
             for item in files {
                 let Some(path) = extract_local_path(item) else {
                     continue;
                 };
+                let key = path.to_string_lossy().into_owned();
                 if is_todo_file(&path) {
-                    let key = path.to_string_lossy().into_owned();
-                    if path.is_file() {
-                        if let Some(loaded) = load_todo_file(&path, &roots, &self.config) {
-                            self.disk_todos.insert(key, loaded);
-                        }
+                    let in_ws = self.is_in_current_workspace(&key);
+                    let loaded_opt = if path.is_file() {
+                        load_todo_file(&path, &roots, &self.config)
                     } else {
-                        self.disk_todos.remove(&key);
+                        None
+                    };
+                    if in_ws {
+                        if let Some(loaded) = &loaded_opt {
+                            self.disk_todos.insert(key.clone(), loaded.clone());
+                        } else {
+                            self.disk_todos.remove(&key);
+                        }
+                    }
+                    if self.overview_open {
+                        let open_live = self
+                            .open_docs
+                            .values()
+                            .find(|d| d.remote.is_none() && d.path.as_deref() == Some(key.as_str()))
+                            .map(|d| (d.text.as_str(), &d.parsed));
+                        let updated = open_live
+                            .or_else(|| loaded_opt.as_ref().map(|f| (f.text.as_str(), &f.parsed)));
+                        if update_project_bundles_file(&mut self.projects_bundles, &key, updated) {
+                            overview_changed = true;
+                        }
                     }
                 } else if self.config.embedded_enabled {
                     self.rescan_single_embedded(&path);
@@ -365,8 +701,7 @@ impl App {
         if self.sidebar_open {
             self.render_sidebar();
         }
-        if self.overview_open {
-            self.rescan_projects_bundles();
+        if self.overview_open && overview_changed {
             self.render_overview();
         }
     }
@@ -375,14 +710,16 @@ impl App {
         let Some(path) = extract_local_path(params) else {
             return;
         };
+        let key = path.to_string_lossy().into_owned();
         let roots = self.workspace_roots();
         if is_todo_file(&path) {
-            if let Some(loaded) = load_todo_file(&path, &roots, &self.config) {
+            if self.is_in_current_workspace(&key)
+                && let Some(loaded) = load_todo_file(&path, &roots, &self.config)
+            {
                 self.disk_todos.insert(loaded.path.clone(), loaded);
             }
             if self.overview_open {
-                self.rescan_projects_bundles();
-                self.render_overview();
+                self.update_overview_for_disk_path(&key);
             }
         } else if self.config.embedded_enabled {
             self.rescan_single_embedded(&path);
@@ -409,39 +746,209 @@ impl App {
         self.rescan_embedded();
     }
 
+    pub fn handle_embedded_scan_complete(&mut self, generation: u64, result: EmbeddedScanResult) {
+        if self.embedded_worker_gen == Some(generation) {
+            self.embedded_worker_gen = None;
+            self.embedded_scan_cancel = None;
+        }
+        if generation != self.embedded_scan_gen {
+            if self.embedded_worker_gen.is_none() && self.embedded_rescan_queued {
+                self.embedded_rescan_queued = false;
+                if self.config.embedded_enabled {
+                    self.spawn_embedded_scan();
+                }
+            }
+            return;
+        }
+
+        let dirty_paths = std::mem::take(&mut self.embedded_dirty_paths);
+
+        if self.config.embedded_enabled {
+            self.embedded_files = result.files;
+            self.embedded_truncated_by_files = result.truncated_by_files;
+            self.embedded_truncated_by_matches = result.truncated_by_matches;
+
+            // Two-phase replay for files modified while the background scan was running:
+            // 1) Remove all dirty paths first so shrinking/deleted files release match quota.
+            // 2) Re-scan dirty paths in deterministic order under the unified match cap.
+            if !dirty_paths.is_empty() {
+                let was_truncated =
+                    self.embedded_truncated_by_files || self.embedded_truncated_by_matches;
+                let dirty_keys: HashSet<String> = dirty_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                self.embedded_files
+                    .retain(|f| !dirty_keys.contains(&f.path));
+                for path in &dirty_paths {
+                    self.apply_single_embedded_bounded(path);
+                }
+                if was_truncated {
+                    if self.sidebar_open && self.sidebar_tab == 3 {
+                        self.embedded_rescan_queued = true;
+                    } else {
+                        self.embedded_dirty = true;
+                    }
+                }
+            }
+        }
+        if self.sidebar_open {
+            self.render_sidebar();
+        }
+        if self.embedded_worker_gen.is_none() && self.embedded_rescan_queued {
+            self.embedded_rescan_queued = false;
+            if self.config.embedded_enabled {
+                if self.sidebar_open && self.sidebar_tab == 3 {
+                    self.spawn_embedded_scan();
+                } else {
+                    self.embedded_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn spawn_embedded_scan(&mut self) {
+        let Some(tx) = self.event_tx.clone() else {
+            return;
+        };
+        if self.embedded_worker_gen.is_some() {
+            self.embedded_rescan_queued = true;
+            return;
+        }
+        self.embedded_scan_gen = self.embedded_scan_gen.wrapping_add(1);
+        let generation = self.embedded_scan_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.embedded_worker_gen = Some(generation);
+        self.embedded_scan_cancel = Some(Arc::clone(&cancel));
+        self.embedded_rescan_queued = false;
+        self.embedded_dirty = false;
+        self.embedded_dirty_paths.clear();
+        self.embedded_full_scan_count += 1;
+
+        let roots = self.workspace_roots();
+        let tags = self.config.embedded_tags.clone();
+        thread::spawn(move || {
+            let result = scan_workspace_embedded_cancellable(&roots, &tags, Some(&cancel));
+            let _ = tx.send(Incoming::EmbeddedScanComplete { generation, result });
+        });
+    }
+
+    fn maybe_flush_dirty_embedded(&mut self) {
+        if !self.embedded_dirty
+            || !self.config.embedded_enabled
+            || !(self.sidebar_open && self.sidebar_tab == 3)
+        {
+            return;
+        }
+        if self.event_tx.is_some() {
+            self.spawn_embedded_scan();
+        } else {
+            self.rescan_embedded();
+        }
+    }
+
     fn rescan_embedded(&mut self) {
+        // Bump generation and cooperatively cancel any active worker so old results are discarded
+        // and at most one background scan thread runs at a time.
+        self.embedded_scan_gen = self.embedded_scan_gen.wrapping_add(1);
+        if let Some(cancel) = &self.embedded_scan_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.embedded_dirty = false;
+        self.embedded_dirty_paths.clear();
+
         if !self.config.embedded_enabled {
+            self.embedded_rescan_queued = false;
             self.embedded_files.clear();
+            self.embedded_truncated_by_files = false;
+            self.embedded_truncated_by_matches = false;
+            return;
+        }
+        if self.event_tx.is_some() {
+            self.embedded_files.clear();
+            self.embedded_truncated_by_files = false;
+            self.embedded_truncated_by_matches = false;
+            if self.embedded_worker_gen.is_some() {
+                self.embedded_rescan_queued = true;
+            } else {
+                self.spawn_embedded_scan();
+            }
             return;
         }
         let roots = self.workspace_roots();
-        self.embedded_files = scan_workspace_embedded(&roots, &self.config.embedded_tags);
+        let scan = scan_workspace_embedded(&roots, &self.config.embedded_tags);
+        self.embedded_full_scan_count += 1;
+        self.embedded_files = scan.files;
+        self.embedded_truncated_by_files = scan.truncated_by_files;
+        self.embedded_truncated_by_matches = scan.truncated_by_matches;
+    }
+
+    fn apply_single_embedded_bounded(&mut self, normalized: &Path) {
+        let path_str = normalized.to_string_lossy().into_owned();
+        if !self.is_in_current_workspace(&path_str) {
+            return;
+        }
+
+        let was_present = self.embedded_files.iter().any(|f| f.path == path_str);
+        let scannable = normalized.is_file() && should_scan_code_file(normalized);
+        if !was_present && !scannable {
+            return;
+        }
+
+        self.embedded_files.retain(|f| f.path != path_str);
+
+        if scannable && let Some(text) = read_bounded_code_file(normalized) {
+            let roots = self.workspace_roots();
+            let display = relative_display(normalized, &roots);
+            if let Some(mut file) =
+                scan_text_for_embedded(&path_str, &display, &text, &self.config.embedded_tags)
+            {
+                let existing_total: usize = self.embedded_files.iter().map(|f| f.items.len()).sum();
+                let room = MAX_TOTAL_MATCHES.saturating_sub(existing_total);
+                if file.items.len() > room {
+                    file.items.truncate(room);
+                    self.embedded_truncated_by_matches = true;
+                }
+                if !file.items.is_empty() {
+                    self.embedded_files.push(file);
+                    self.embedded_files
+                        .sort_by(|a, b| a.display.cmp(&b.display));
+                }
+            }
+        }
     }
 
     fn rescan_single_embedded(&mut self, path: &Path) {
-        let path_str = path.to_string_lossy().into_owned();
-        self.embedded_files.retain(|f| f.path != path_str);
+        let normalized = normalize_path(path);
+        let path_str = normalized.to_string_lossy().into_owned();
+        if !self.is_in_current_workspace(&path_str) {
+            return;
+        }
 
-        if !path.is_file() || !should_scan_code_file(path) {
+        let was_present = self.embedded_files.iter().any(|f| f.path == path_str);
+        let scannable = normalized.is_file() && should_scan_code_file(&normalized);
+        let scan_in_flight = self.embedded_worker_gen.is_some();
+        if !was_present && !scannable && !scan_in_flight {
             return;
         }
-        let Ok(bytes) = fs::read(path) else {
-            return;
-        };
-        if bytes.len() > 512 * 1024 || bytes[..bytes.len().min(512)].contains(&0) {
+
+        let was_truncated = self.embedded_truncated_by_files || self.embedded_truncated_by_matches;
+        self.apply_single_embedded_bounded(&normalized);
+
+        if scan_in_flight {
+            // Remember this path so when the in-flight scan finishes it cannot overwrite this save.
+            self.embedded_dirty_paths.insert(normalized);
             return;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return;
-        };
-        let roots = self.workspace_roots();
-        let display = relative_display(path, &roots);
-        if let Some(file) =
-            scan_text_for_embedded(&path_str, &display, text, &self.config.embedded_tags)
-        {
-            self.embedded_files.push(file);
-            self.embedded_files
-                .sort_by(|a, b| a.display.cmp(&b.display));
+
+        // If the scan was already truncated, never synchronously walk 2,000 files on the message
+        // loop: defer while the Code tab is closed, or coalesce a single background scan when visible.
+        if was_truncated {
+            if self.sidebar_open && self.sidebar_tab == 3 && self.event_tx.is_some() {
+                self.spawn_embedded_scan();
+            } else {
+                self.embedded_dirty = true;
+            }
         }
     }
 
@@ -455,14 +962,17 @@ impl App {
             .and_then(Value::as_str)
             .unwrap_or("TODO")
             .to_owned();
-        let path = params
-            .get("path")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
         let remote = params
             .get("remote")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let path = params.get("path").and_then(Value::as_str).map(|p| {
+            if remote.is_none() {
+                normalize_path_str(p)
+            } else {
+                p.to_owned()
+            }
+        });
         let text = params
             .get("text")
             .and_then(Value::as_str)
@@ -491,10 +1001,7 @@ impl App {
         if self.sidebar_open {
             self.render_sidebar();
         }
-        if self.overview_open {
-            self.rescan_projects_bundles();
-            self.render_overview();
-        }
+        self.update_overview_for_open_doc(id);
     }
 
     fn on_document_changed(&mut self, params: &Value) {
@@ -522,26 +1029,29 @@ impl App {
         if self.sidebar_open {
             self.render_sidebar();
         }
-        if self.overview_open {
-            self.rescan_projects_bundles();
-            self.render_overview();
-        }
+        self.update_overview_for_open_doc(id);
     }
 
     fn on_document_closed(&mut self, params: &Value) {
         let Some(id) = params.get("document").and_then(Value::as_u64) else {
             return;
         };
-        let closed_path = self.open_docs.remove(&id).and_then(|d| d.path);
-        if let Some(path_str) = closed_path {
-            let p = PathBuf::from(&path_str);
+        let closed = self.open_docs.remove(&id);
+        let closed_local_path = closed
+            .as_ref()
+            .filter(|d| d.remote.is_none())
+            .and_then(|d| d.path.clone());
+        if let Some(path_str) = &closed_local_path
+            && self.is_in_current_workspace(path_str)
+        {
+            let p = PathBuf::from(path_str);
             let roots = self.workspace_roots();
             if p.is_file() {
                 if let Some(loaded) = load_todo_file(&p, &roots, &self.config) {
-                    self.disk_todos.insert(path_str, loaded);
+                    self.disk_todos.insert(path_str.clone(), loaded);
                 }
             } else {
-                self.disk_todos.remove(&path_str);
+                self.disk_todos.remove(path_str);
             }
         }
         if self.active_doc == Some(id) {
@@ -551,17 +1061,21 @@ impl App {
         if self.sidebar_open {
             self.render_sidebar();
         }
-        if self.overview_open {
-            self.rescan_projects_bundles();
-            self.render_overview();
+        if let Some(path_str) = closed_local_path {
+            self.update_overview_for_disk_path(&path_str);
         }
     }
 
     fn on_active_editor_changed(&mut self, params: &Value) {
-        self.active_file_path = params
-            .get("path")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+        let is_remote = params.get("remote").is_some_and(|r| !r.is_null());
+        self.active_file_path = if is_remote {
+            None
+        } else {
+            params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(normalize_path_str)
+        };
 
         let doc_id = params.get("document").and_then(Value::as_u64);
         let mut needs_refresh = false;
@@ -598,20 +1112,61 @@ impl App {
     fn open_or_create_default_todo(&mut self) {
         let roots = self.workspace_roots();
         let existing: Vec<DiskTodoFile> = self.disk_todos.values().cloned().collect();
-        match find_or_create_default_todo(&roots, &self.config, &existing) {
-            Ok((path, created)) => {
-                if created && let Some(loaded) = load_todo_file(&path, &roots, &self.config) {
-                    self.disk_todos.insert(loaded.path.clone(), loaded);
-                    if self.sidebar_open {
-                        self.render_sidebar();
-                    }
+        if let Some(path) = find_existing_todo(&roots, &self.config, &existing) {
+            self.execute_jump(&JumpAction::OpenFile {
+                path: path.to_string_lossy().into_owned(),
+                remote: None,
+                line: 1,
+                column: 1,
+            });
+            return;
+        }
+
+        if self.pending_create_pick.is_some() {
+            return;
+        }
+
+        match default_todo_target(&roots, &self.config) {
+            Ok(target_path) => {
+                let display = relative_display(&target_path, &roots);
+                let zh = self.is_zh();
+                let req_id = self.host.request_async(
+                    "winc/showPick",
+                    json!({
+                        "title": if zh { "未找到 TODO 文件" } else { "No TODO file found" },
+                        "placeholder": if zh {
+                            "确认是否新建 TODO 文件，或按 Esc 取消"
+                        } else {
+                            "Confirm creating a new TODO file, or press Esc to cancel"
+                        },
+                        "selected": 0,
+                        "items": [
+                            {
+                                "label": if zh {
+                                    format!("新建 {display}")
+                                } else {
+                                    format!("Create {display}")
+                                },
+                                "detail": if zh {
+                                    format!("工作区根目录 · {display}")
+                                } else {
+                                    format!("Workspace root · {display}")
+                                }
+                            },
+                            {
+                                "label": if zh { "取消" } else { "Cancel" },
+                                "detail": if zh {
+                                    "不创建任何文件"
+                                } else {
+                                    "Do not create any file"
+                                }
+                            }
+                        ]
+                    }),
+                );
+                if let Some(id) = req_id {
+                    self.pending_create_pick = Some((id, target_path));
                 }
-                self.execute_jump(&JumpAction::OpenFile {
-                    path: path.to_string_lossy().into_owned(),
-                    remote: None,
-                    line: 1,
-                    column: 1,
-                });
             }
             Err(err) => {
                 self.host.notify(
@@ -673,19 +1228,35 @@ impl App {
             return;
         }
 
-        let edits = apply_action(text, &line_ranges, action, &self.config, now_local());
+        let (edits, skipped_with_open_subtasks) = if action == TodoAction::Archive {
+            let outcome = archive_finished_with_report(text, &self.config);
+            (outcome.edits, outcome.skipped_with_open_subtasks)
+        } else {
+            (
+                apply_action(text, &line_ranges, action, &self.config, now_local()),
+                0,
+            )
+        };
+
         if edits.is_empty() {
             if action == TodoAction::Archive {
-                self.host.notify(
-                    "winc/notify",
-                    json!({
-                        "message": if self.is_zh() {
-                            "没有可归档的已完成或已取消任务"
-                        } else {
-                            "No finished tasks to archive"
-                        }
-                    }),
-                );
+                let message = if skipped_with_open_subtasks > 0 {
+                    if self.is_zh() {
+                        format!(
+                            "保留了 {skipped_with_open_subtasks} 项包含未完成子任务的已完成或已取消任务，请先完成或移出子任务后再归档"
+                        )
+                    } else {
+                        format!(
+                            "Kept {skipped_with_open_subtasks} finished/cancelled task(s) with unfinished subtasks; finish or move them before archiving"
+                        )
+                    }
+                } else if self.is_zh() {
+                    "没有可归档的已完成或已取消任务".to_owned()
+                } else {
+                    "No finished tasks to archive".to_owned()
+                };
+                self.host
+                    .notify("winc/notify", json!({ "message": message }));
             } else if action == TodoAction::SortPriority {
                 self.host.notify(
                     "winc/notify",
@@ -702,7 +1273,7 @@ impl App {
         }
 
         let edit_values: Vec<Value> = edits.iter().map(|e| e.to_json()).collect();
-        let _ = self.host.request(
+        let applied = self.host.request(
             "winc/applyEdit",
             json!({
                 "document": document,
@@ -711,6 +1282,22 @@ impl App {
             }),
             RPC_TIMEOUT,
         );
+        if applied.is_ok() && action == TodoAction::Archive && skipped_with_open_subtasks > 0 {
+            self.host.notify(
+                "winc/notify",
+                json!({
+                    "message": if self.is_zh() {
+                        format!(
+                            "已归档完成项（保留了 {skipped_with_open_subtasks} 项含未完成子任务的已完成或已取消任务）"
+                        )
+                    } else {
+                        format!(
+                            "Archived finished tasks (kept {skipped_with_open_subtasks} with unfinished subtasks)"
+                        )
+                    }
+                }),
+            );
+        }
     }
 
     fn on_status_clicked(&mut self, params: &Value) {
@@ -723,115 +1310,215 @@ impl App {
     }
 
     fn on_completion(&self, params: &Value) -> Value {
+        let Some((line_1based, start_col, end_col, has_existing_args)) =
+            self.find_at_tag_completion_range(params)
+        else {
+            return json!({ "items": [] });
+        };
+
         let now_ts = format_timestamp(now_local());
         let zh = self.is_zh();
-        let triggered_by_at = params
-            .get("character")
-            .and_then(Value::as_str)
-            .is_some_and(|c| c == "@");
+        let range = json!({
+            "start": { "line": line_1based, "column": start_col },
+            "end": { "line": line_1based, "column": end_col }
+        });
 
-        let candidates: Vec<(&str, &str, String, bool)> = vec![
-            (
-                "@critical",
-                if zh {
-                    "最高优先级（显示在 Critical 视图）"
-                } else {
-                    "Critical priority (Critical view)"
-                },
-                "@critical".to_owned(),
-                false,
-            ),
-            (
-                "@high",
-                if zh { "高优先级" } else { "High priority" },
-                "@high".to_owned(),
-                false,
-            ),
-            (
-                "@low",
-                if zh { "低优先级" } else { "Low priority" },
-                "@low".to_owned(),
-                false,
-            ),
-            (
-                "@today",
-                if zh {
-                    "今日目标"
-                } else {
-                    "Scheduled for today"
-                },
-                "@today".to_owned(),
-                false,
-            ),
-            (
-                "@doing",
-                if zh {
-                    "标记为进行中（显示在 Doing 视图）"
-                } else {
-                    "Mark as active (Doing view)"
-                },
-                "@doing".to_owned(),
-                false,
-            ),
-            (
-                "@started(...)",
-                if zh {
-                    "带当前时间的开始标记"
-                } else {
-                    "Start timestamp tag"
-                },
-                format!("@started({now_ts})"),
-                false,
-            ),
-            (
-                "@est(30m)",
-                if zh {
-                    "预估工时 30 分钟"
-                } else {
-                    "Estimate 30 minutes"
-                },
-                "@est(${1:30m})".to_owned(),
-                true,
-            ),
-            (
-                "@est(1h)",
-                if zh {
-                    "预估工时 1 小时"
-                } else {
-                    "Estimate 1 hour"
-                },
-                "@est(${1:1h})".to_owned(),
-                true,
-            ),
-        ];
+        // When the cursor is inside a tag that already has `(...)` arguments (e.g. `@es|t(2h)`),
+        // offer only parameterized tag names without duplicating parentheses.
+        let candidates: Vec<(&str, &str, &str, String, bool)> = if has_existing_args {
+            vec![
+                (
+                    "@started",
+                    "@started",
+                    if zh {
+                        "开始时间标签（保留已有参数）"
+                    } else {
+                        "Start timestamp tag (keeps existing arguments)"
+                    },
+                    "@started".to_owned(),
+                    false,
+                ),
+                (
+                    "@est",
+                    "@est",
+                    if zh {
+                        "预估工时标签（保留已有参数）"
+                    } else {
+                        "Estimate tag (keeps existing arguments)"
+                    },
+                    "@est".to_owned(),
+                    false,
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    "@critical",
+                    "@critical",
+                    if zh {
+                        "最高优先级（显示在 Critical 视图）"
+                    } else {
+                        "Critical priority (Critical view)"
+                    },
+                    "@critical".to_owned(),
+                    false,
+                ),
+                (
+                    "@high",
+                    "@high",
+                    if zh { "高优先级" } else { "High priority" },
+                    "@high".to_owned(),
+                    false,
+                ),
+                (
+                    "@low",
+                    "@low",
+                    if zh { "低优先级" } else { "Low priority" },
+                    "@low".to_owned(),
+                    false,
+                ),
+                (
+                    "@today",
+                    "@today",
+                    if zh {
+                        "今日目标"
+                    } else {
+                        "Scheduled for today"
+                    },
+                    "@today".to_owned(),
+                    false,
+                ),
+                (
+                    "@doing",
+                    "@doing",
+                    if zh {
+                        "标记为进行中（显示在 Doing 视图）"
+                    } else {
+                        "Mark as active (Doing view)"
+                    },
+                    "@doing".to_owned(),
+                    false,
+                ),
+                (
+                    "@started(...)",
+                    "@started",
+                    if zh {
+                        "带当前时间的开始标记"
+                    } else {
+                        "Start timestamp tag"
+                    },
+                    format!("@started({now_ts})"),
+                    false,
+                ),
+                (
+                    "@est(30m)",
+                    "@est(30m)",
+                    if zh {
+                        "预估工时 30 分钟"
+                    } else {
+                        "Estimate 30 minutes"
+                    },
+                    "@est(${1:30m})".to_owned(),
+                    true,
+                ),
+                (
+                    "@est(1h)",
+                    "@est(1h)",
+                    if zh {
+                        "预估工时 1 小时"
+                    } else {
+                        "Estimate 1 hour"
+                    },
+                    "@est(${1:1h})".to_owned(),
+                    true,
+                ),
+            ]
+        };
 
         let items: Vec<Value> = candidates
             .into_iter()
             .enumerate()
-            .map(|(idx, (label, detail, insert, snippet))| {
-                let insert_text = if triggered_by_at {
-                    insert.strip_prefix('@').unwrap_or(&insert).to_owned()
-                } else {
-                    insert
-                };
-                json!({
-                    "label": label,
-                    "kind": 14,
-                    "detail": detail,
-                    "sortText": format!("{idx:02}"),
-                    "insertText": insert_text,
-                    "snippet": snippet
-                })
-            })
+            .map(
+                |(idx, (label, filter_text, detail, insert_text, snippet))| {
+                    json!({
+                        "label": label,
+                        "kind": 14,
+                        "detail": detail,
+                        "filterText": filter_text,
+                        "sortText": format!("{idx:02}"),
+                        "insertText": insert_text,
+                        "snippet": snippet,
+                        "range": range
+                    })
+                },
+            )
             .collect();
 
         json!({ "items": items })
+    }
+
+    /// Returns `(line_1based, start_col_1based, end_col_1based, has_existing_args)` covering `@<tag>`
+    /// when the cursor is positioned on a standalone `@` built-in tag prefix; returns `None` for
+    /// normal words, emails, custom hyphenated/dotted tags (e.g. `@client-hi`), or mismatched/missing revisions.
+    fn find_at_tag_completion_range(&self, params: &Value) -> Option<(usize, usize, usize, bool)> {
+        let doc_id = params.get("document").and_then(Value::as_u64)?;
+        let rev = params.get("revision").and_then(Value::as_u64)?;
+        let doc = self.open_docs.get(&doc_id)?;
+        if rev != doc.revision {
+            return None;
+        }
+        let line_1based = params.pointer("/position/line").and_then(Value::as_u64)? as usize;
+        let col_1based = params.pointer("/position/column").and_then(Value::as_u64)? as usize;
+        if line_1based == 0 || col_1based == 0 {
+            return None;
+        }
+        let parsed_line = doc.parsed.lines.get(line_1based - 1)?;
+        let chars: Vec<char> = parsed_line.raw.chars().collect();
+        let cursor_idx = col_1based - 1;
+        if cursor_idx > chars.len() {
+            return None;
+        }
+
+        let mut prefix_start = cursor_idx;
+        while prefix_start > 0 && is_tag_name_char(chars[prefix_start - 1]) {
+            prefix_start -= 1;
+        }
+        if prefix_start == 0 || chars[prefix_start - 1] != '@' {
+            return None;
+        }
+        let at_idx = prefix_start - 1;
+        if at_idx > 0 && !chars[at_idx - 1].is_whitespace() {
+            return None;
+        }
+
+        // All built-in tags are pure ASCII letters; skip custom tags containing `-`, `.`, `_`, or digits
+        // (e.g. `@client-hi`) so Winc's word-boundary filtering can never replace them with `@high`.
+        if chars[prefix_start..cursor_idx]
+            .iter()
+            .any(|c| !c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+
+        let mut tag_end = cursor_idx;
+        while tag_end < chars.len() && is_tag_name_char(chars[tag_end]) {
+            tag_end += 1;
+        }
+        if chars[prefix_start..tag_end]
+            .iter()
+            .any(|c| !c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        let has_existing_args = chars.get(tag_end) == Some(&'(');
+        Some((line_1based, at_idx + 1, tag_end + 1, has_existing_args))
     }
 
     fn on_page_opened(&mut self, params: &Value) {
         match params.get("page").and_then(Value::as_str) {
             Some(SIDEBAR_PAGE_ID) => {
                 self.sidebar_open = true;
+                self.maybe_flush_dirty_embedded();
                 self.render_sidebar();
             }
             Some(OVERVIEW_PAGE_ID) => {
@@ -864,6 +1551,7 @@ impl App {
                 "todo-tabs" => {
                     if let Some(selected) = params.get("selected").and_then(Value::as_u64) {
                         self.sidebar_tab = selected as usize;
+                        self.maybe_flush_dirty_embedded();
                         self.render_sidebar();
                     }
                 }
@@ -1030,7 +1718,9 @@ impl App {
         let mut sources = Vec::new();
 
         for doc in self.open_docs.values() {
-            if let Some(p) = &doc.path {
+            if doc.remote.is_none()
+                && let Some(p) = &doc.path
+            {
                 open_paths.insert(p.clone());
             }
             let display = doc
@@ -1248,8 +1938,8 @@ impl App {
 
         let mut embedded_tree = Vec::new();
         let mut embedded_count = 0usize;
-        let embedded_snapshot = self.embedded_files.clone();
-        for file in &embedded_snapshot {
+        let mut new_embedded_targets: Vec<(String, JumpAction)> = Vec::new();
+        for file in &self.embedded_files {
             if self.embedded_active_only
                 && self.active_file_path.as_deref() != Some(file.path.as_str())
             {
@@ -1266,7 +1956,7 @@ impl App {
                 })
                 .map(|item| {
                     let item_id = format!("emb-{}-{}", file.display, item.line);
-                    self.sidebar_targets.insert(
+                    new_embedded_targets.push((
                         item_id.clone(),
                         JumpAction::OpenFile {
                             path: item.path.clone(),
@@ -1274,7 +1964,7 @@ impl App {
                             line: item.line,
                             column: item.column,
                         },
-                    );
+                    ));
                     let icon = match item.tag.as_str() {
                         "FIXME" | "BUG" => "winc:warning",
                         "HACK" => "winc:code",
@@ -1293,7 +1983,7 @@ impl App {
             if !matched.is_empty() {
                 embedded_count += matched.len();
                 let file_id = format!("emb-file-{}", file.display);
-                self.sidebar_targets.insert(
+                new_embedded_targets.push((
                     file_id.clone(),
                     JumpAction::OpenFile {
                         path: file.path.clone(),
@@ -1301,7 +1991,7 @@ impl App {
                         line: file.items.first().map_or(1, |i| i.line),
                         column: 1,
                     },
-                );
+                ));
                 embedded_tree.push(json!({
                     "id": file_id,
                     "text": file.display,
@@ -1312,6 +2002,7 @@ impl App {
                 }));
             }
         }
+        self.sidebar_targets.extend(new_embedded_targets);
 
         let doing_tab = if doing_items.is_empty() {
             json!({
@@ -1414,34 +2105,89 @@ impl App {
                 "items": embedded_tree
             })
         };
+        let embedded_truncated =
+            self.embedded_truncated_by_files || self.embedded_truncated_by_matches;
+        let mut embedded_children = vec![json!({
+            "type": "checkbox",
+            "id": "todo-embedded-active",
+            "label": if zh { "仅看当前文件" } else { "Active file only" },
+            "value": self.embedded_active_only
+        })];
+        if self.config.embedded_enabled && embedded_truncated {
+            let notice = match (
+                self.embedded_truncated_by_files,
+                self.embedded_truncated_by_matches,
+            ) {
+                (true, true) => {
+                    if zh {
+                        format!(
+                            "结果已截断：达到扫描上限（{MAX_SCANNED_FILES} 个文件 / {MAX_TOTAL_MATCHES} 条匹配），部分源码 TODO 未显示。"
+                        )
+                    } else {
+                        format!(
+                            "Results truncated: scan limit reached ({MAX_SCANNED_FILES} files / {MAX_TOTAL_MATCHES} matches); some code TODOs are not shown."
+                        )
+                    }
+                }
+                (true, false) => {
+                    if zh {
+                        format!(
+                            "结果已截断：已扫描前 {MAX_SCANNED_FILES} 个文件，其余文件未继续扫描。"
+                        )
+                    } else {
+                        format!(
+                            "Results truncated: stopped after scanning {MAX_SCANNED_FILES} files; remaining files were not scanned."
+                        )
+                    }
+                }
+                (false, true) => {
+                    if zh {
+                        format!(
+                            "结果已截断：已达到 {MAX_TOTAL_MATCHES} 条匹配上限，其余文件未继续扫描。"
+                        )
+                    } else {
+                        format!(
+                            "Results truncated: stopped after {MAX_TOTAL_MATCHES} matches; remaining files were not scanned."
+                        )
+                    }
+                }
+                (false, false) => unreachable!(),
+            };
+            embedded_children.push(json!({
+                "type": "text",
+                "muted": true,
+                "text": notice
+            }));
+        }
+        embedded_children.push(embedded_content);
+
         let embedded_tab = json!({
             "type": "box",
             "direction": "column",
             "gap": 6,
-            "children": [
-                {
-                    "type": "checkbox",
-                    "id": "todo-embedded-active",
-                    "label": if zh { "仅看当前文件" } else { "Active file only" },
-                    "value": self.embedded_active_only
-                },
-                embedded_content
-            ]
+            "children": embedded_children
         });
+
+        let embedded_count_label =
+            if embedded_truncated && !self.embedded_active_only && query.is_empty() {
+                format!("{embedded_count}+")
+            } else {
+                embedded_count.to_string()
+            };
 
         let titles = if zh {
             vec![
                 format!("进行中 ({})", doing_items.len()),
                 format!("高优 ({})", critical_items.len()),
                 format!("文件 ({})", sources.len()),
-                format!("代码 ({embedded_count})"),
+                format!("代码 ({embedded_count_label})"),
             ]
         } else {
             vec![
                 format!("Doing ({})", doing_items.len()),
                 format!("Critical ({})", critical_items.len()),
                 format!("Files ({})", sources.len()),
-                format!("Code ({embedded_count})"),
+                format!("Code ({embedded_count_label})"),
             ]
         };
 
@@ -1524,9 +2270,7 @@ impl App {
         let zh = self.is_zh();
         let now = now_local();
         let query = self.overview_filter.to_ascii_lowercase();
-        self.overview_targets.clear();
-
-        let bundles = self.projects_bundles.clone();
+        let mut new_targets = HashMap::new();
 
         let mut total_projects = 0usize;
         let mut total_open = 0usize;
@@ -1535,7 +2279,7 @@ impl App {
         let mut all_doing_items = Vec::new();
         let mut all_critical_items = Vec::new();
 
-        for (p_idx, bundle) in bundles.iter().enumerate() {
+        for (p_idx, bundle) in self.projects_bundles.iter().enumerate() {
             let project_in_ws = self.is_in_current_workspace(&bundle.project.path);
             let mut file_nodes = Vec::new();
             let mut project_visible_tasks = 0usize;
@@ -1548,7 +2292,7 @@ impl App {
                     }
                     if t.is_doing() && matches_overview_query(&bundle.project.name, t, &query) {
                         let item_id = format!("ov-doing-{p_idx}-{f_idx}-{}", t.line + 1);
-                        self.overview_targets.insert(
+                        new_targets.insert(
                             item_id.clone(),
                             self.make_overview_jump(
                                 project_in_ws,
@@ -1579,7 +2323,7 @@ impl App {
                         && matches_overview_query(&bundle.project.name, t, &query)
                     {
                         let item_id = format!("ov-crit-{p_idx}-{f_idx}-{}", t.line + 1);
-                        self.overview_targets.insert(
+                        new_targets.insert(
                             item_id.clone(),
                             self.make_overview_jump(
                                 project_in_ws,
@@ -1605,7 +2349,7 @@ impl App {
                     }
                     project_visible_tasks += 1;
                     let item_id = format!("ov-task-{p_idx}-{f_idx}-{}", t.line + 1);
-                    self.overview_targets.insert(
+                    new_targets.insert(
                         item_id.clone(),
                         self.make_overview_jump(
                             project_in_ws,
@@ -1636,7 +2380,7 @@ impl App {
 
                 if !task_nodes.is_empty() {
                     let file_id = format!("ov-file-{p_idx}-{f_idx}");
-                    self.overview_targets.insert(
+                    new_targets.insert(
                         file_id.clone(),
                         self.make_overview_jump(project_in_ws, &bundle.project.path, &file.path, 1),
                     );
@@ -1668,7 +2412,7 @@ impl App {
             total_finished += bundle.finished_count();
 
             let proj_id = format!("ov-proj-{p_idx}");
-            self.overview_targets.insert(
+            new_targets.insert(
                 proj_id.clone(),
                 JumpAction::OpenFolder {
                     path: bundle.project.path.clone(),
@@ -1708,6 +2452,7 @@ impl App {
                 "items": file_nodes
             }));
         }
+        self.overview_targets = new_targets;
 
         let all_tab = if !self.projects_loaded {
             json!({
@@ -2089,6 +2834,22 @@ impl App {
     }
 }
 
+fn live_doc_overrides(open_docs: &HashMap<u64, TrackedDoc>) -> HashMap<String, (&str, &ParsedDoc)> {
+    let mut overrides = HashMap::new();
+    for doc in open_docs.values() {
+        if doc.remote.is_none()
+            && let Some(p) = &doc.path
+        {
+            overrides.insert(p.clone(), (doc.text.as_str(), &doc.parsed));
+        }
+    }
+    overrides
+}
+
+fn is_tag_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
 fn extract_local_path(val: &Value) -> Option<PathBuf> {
     if val.get("remote").is_some_and(|r| !r.is_null()) {
         return None;
@@ -2097,7 +2858,7 @@ fn extract_local_path(val: &Value) -> Option<PathBuf> {
     if path.is_empty() {
         None
     } else {
-        Some(PathBuf::from(path))
+        Some(normalize_path(Path::new(path)))
     }
 }
 
@@ -2234,6 +2995,36 @@ fn line_col_to_byte(text: &str, line_1based: usize, col_1based: usize) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_app() -> (App, Arc<Mutex<Vec<u8>>>) {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::new(SharedBuffer(Arc::clone(&out)));
+        (App::new(host), out)
+    }
+
+    fn decode_frames(bytes: &[u8]) -> Vec<Value> {
+        let mut cur = io::Cursor::new(bytes);
+        let mut frames = Vec::new();
+        while let Some(v) = crate::protocol::read_frame(&mut cur) {
+            frames.push(v);
+        }
+        frames
+    }
 
     #[test]
     fn incremental_change_handles_cjk_positions() {
@@ -2245,5 +3036,863 @@ mod tests {
         });
         apply_incremental_change(&mut text, &change);
         assert_eq!(text, "项目:\n  ☐ 完成测试\n");
+    }
+
+    #[test]
+    fn completion_only_triggers_for_at_tags_and_replaces_at_cleanly() {
+        let (mut app, _) = test_app();
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 1,
+                "revision": 3,
+                "name": "TODO",
+                "text": "Work:\n  ☐ start task @ @hi user@start\n  ☐ 修复中文 @cr\n"
+            }),
+        );
+
+        // Normal word `start` must return empty items.
+        let res_word = app.on_completion(&json!({
+            "document": 1,
+            "revision": 3,
+            "position": { "line": 2, "column": 10 },
+            "trigger": "invoked"
+        }));
+        assert_eq!(res_word["items"].as_array().unwrap().len(), 0);
+
+        // Email-like `user@start` must NOT trigger tag completion.
+        let res_email = app.on_completion(&json!({
+            "document": 1,
+            "revision": 3,
+            "position": { "line": 2, "column": 32 },
+            "trigger": "invoked"
+        }));
+        assert_eq!(res_email["items"].as_array().unwrap().len(), 0);
+
+        // Triggered on bare `@` (column 16 is `@`, cursor at column 17).
+        let res_at = app.on_completion(&json!({
+            "document": 1,
+            "revision": 3,
+            "position": { "line": 2, "column": 17 },
+            "trigger": "character",
+            "character": "@"
+        }));
+        let items_at = res_at["items"].as_array().unwrap();
+        assert!(!items_at.is_empty());
+        assert_eq!(
+            items_at[0]["range"]["start"],
+            json!({"line": 2, "column": 16})
+        );
+        assert_eq!(
+            items_at[0]["range"]["end"],
+            json!({"line": 2, "column": 17})
+        );
+        assert_eq!(items_at[0]["insertText"], json!("@critical"));
+
+        // Invoked after `@hi` (columns 18..21): range must cover `@hi` so insertText `@high` never creates `@@high`.
+        let res_hi = app.on_completion(&json!({
+            "document": 1,
+            "revision": 3,
+            "position": { "line": 2, "column": 21 },
+            "trigger": "invoked"
+        }));
+        let items_hi = res_hi["items"].as_array().unwrap();
+        let high = items_hi
+            .iter()
+            .find(|i| i["label"] == "@high")
+            .expect("@high candidate");
+        assert_eq!(high["range"]["start"], json!({"line": 2, "column": 18}));
+        assert_eq!(high["range"]["end"], json!({"line": 2, "column": 21}));
+        assert_eq!(high["insertText"], json!("@high"));
+        assert_eq!(high["filterText"], json!("@high"));
+
+        // CJK characters before `@cr`: 1-based Unicode char columns (`  ☐ 修复中文 ` = 9 chars, `@` at col 10, cursor at col 13).
+        let res_cjk = app.on_completion(&json!({
+            "document": 1,
+            "revision": 3,
+            "position": { "line": 3, "column": 13 },
+            "trigger": "invoked"
+        }));
+        let items_cjk = res_cjk["items"].as_array().unwrap();
+        assert_eq!(
+            items_cjk[0]["range"]["start"],
+            json!({"line": 3, "column": 10})
+        );
+        assert_eq!(
+            items_cjk[0]["range"]["end"],
+            json!({"line": 3, "column": 13})
+        );
+
+        // Stale revision must return empty.
+        let res_stale = app.on_completion(&json!({
+            "document": 1,
+            "revision": 2,
+            "position": { "line": 2, "column": 21 },
+            "trigger": "invoked"
+        }));
+        assert_eq!(res_stale["items"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn open_todo_asks_before_creating_and_respects_cancel_and_confirm() {
+        let base = std::env::temp_dir().join(format!("winc_todo_pick_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let todo_path = base.join("TODO");
+
+        let (mut app, out) = test_app();
+        app.workspace_root = Some(base.clone());
+
+        // Trigger open-todo when no TODO file exists -> must ask via winc/showPick and NOT create file.
+        app.handle_notification("winc/action", json!({ "action": "open-todo" }));
+        assert!(!todo_path.exists());
+        let frames = decode_frames(&out.lock().unwrap());
+        let pick_req = frames
+            .iter()
+            .find(|m| m.get("method") == Some(&json!("winc/showPick")))
+            .expect("expected winc/showPick request");
+        let req_id = pick_req["id"].as_u64().unwrap();
+
+        // Dismiss with null -> still no file created.
+        app.handle_response(req_id, Some(Value::Null), None);
+        assert!(!todo_path.exists());
+
+        // Trigger again and confirm index 0 -> creates file and opens it.
+        out.lock().unwrap().clear();
+        app.handle_notification("winc/action", json!({ "action": "open-todo" }));
+        let frames2 = decode_frames(&out.lock().unwrap());
+        let req_id2 = frames2
+            .iter()
+            .find(|m| m.get("method") == Some(&json!("winc/showPick")))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.handle_response(req_id2, Some(json!({ "index": 0 })), None);
+        assert!(todo_path.is_file());
+
+        let frames3 = decode_frames(&out.lock().unwrap());
+        assert!(
+            frames3
+                .iter()
+                .any(|m| m.get("method") == Some(&json!("winc/openFile")))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn document_changed_updates_overview_incrementally_without_disk_rescan() {
+        let (mut app, _) = test_app();
+        let p_a = "/virtual/project-a";
+        let p_b = "/virtual/project-b";
+        let file_a = "/virtual/project-a/TODO";
+        let file_b = "/virtual/project-b/TODO";
+        let cfg = Config::default();
+
+        let text_a = "A:\n  ☐ Task A\n";
+        let text_b = "B:\n  ☐ Task B @critical\n";
+
+        app.overview_open = true;
+        app.projects_loaded = true;
+        app.projects_bundles = vec![
+            ProjectTodoBundle {
+                project: ProjectInfo {
+                    path: p_a.to_owned(),
+                    remote: None,
+                    name: "project-a".to_owned(),
+                    pinned: false,
+                    opened_at: None,
+                    window: Some(1),
+                },
+                files: vec![DiskTodoFile {
+                    path: file_a.to_owned(),
+                    display: "TODO".to_owned(),
+                    text: text_a.to_owned(),
+                    parsed: ParsedDoc::parse(text_a, &cfg),
+                }],
+                open_count: 1,
+                done_count: 0,
+                cancelled_count: 0,
+                doing_count: 0,
+                critical_count: 0,
+            },
+            ProjectTodoBundle {
+                project: ProjectInfo {
+                    path: p_b.to_owned(),
+                    remote: None,
+                    name: "project-b".to_owned(),
+                    pinned: false,
+                    opened_at: None,
+                    window: None,
+                },
+                files: vec![DiskTodoFile {
+                    path: file_b.to_owned(),
+                    display: "TODO".to_owned(),
+                    text: text_b.to_owned(),
+                    parsed: ParsedDoc::parse(text_b, &cfg),
+                }],
+                open_count: 1,
+                done_count: 0,
+                cancelled_count: 0,
+                doing_count: 0,
+                critical_count: 1,
+            },
+        ];
+
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 10,
+                "revision": 1,
+                "name": "TODO",
+                "path": file_a,
+                "text": text_a
+            }),
+        );
+        app.handle_notification(
+            "winc/documentChanged",
+            json!({
+                "document": 10,
+                "revision": 2,
+                "text": "A:\n  ☐ Task A @started(26-12-30 12:00)\n"
+            }),
+        );
+
+        // Both bundles must remain intact (a full disk rescan would have dropped virtual dirs),
+        // and project-a must reflect the live edit.
+        assert_eq!(app.projects_bundles.len(), 2);
+        let bundle_a = app
+            .projects_bundles
+            .iter()
+            .find(|b| b.project.name == "project-a")
+            .unwrap();
+        let bundle_b = app
+            .projects_bundles
+            .iter()
+            .find(|b| b.project.name == "project-b")
+            .unwrap();
+        assert_eq!(bundle_a.doing_count, 1);
+        assert_eq!(bundle_b.critical_count, 1);
+    }
+
+    #[test]
+    fn sidebar_renders_truncation_notice_when_embedded_scan_hits_limits() {
+        let (mut app, out) = test_app();
+        app.sidebar_open = true;
+        app.embedded_truncated_by_files = true;
+        app.embedded_truncated_by_matches = false;
+        app.render_sidebar();
+
+        let frames = decode_frames(&out.lock().unwrap());
+        let render = frames
+            .iter()
+            .rfind(|m| m.get("method") == Some(&json!("winc/render")))
+            .expect("winc/render frame");
+        let serialized = render.to_string();
+        assert!(serialized.contains("2000 files"));
+        assert!(serialized.contains("Code (0+)"));
+    }
+
+    #[test]
+    fn completion_handles_existing_args_custom_tags_missing_revision_and_crlf() {
+        let (mut app, _) = test_app();
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 2,
+                "revision": 4,
+                "name": "TODO",
+                "text": "Work:\r\n  ☐ @est(2h) @started(old) @client-hi @v1.2 @high\r\n"
+            }),
+        );
+
+        // Inside `@es|t(2h)` (col 8 is after `s`): must NOT append duplicate `(30m)`.
+        let res_est = app.on_completion(&json!({
+            "document": 2,
+            "revision": 4,
+            "position": { "line": 2, "column": 8 },
+            "trigger": "invoked"
+        }));
+        let items_est = res_est["items"].as_array().unwrap();
+        assert!(!items_est.is_empty());
+        assert!(items_est.iter().all(|i| {
+            let ins = i["insertText"].as_str().unwrap();
+            !ins.contains('(') && i["snippet"] == json!(false)
+        }));
+        assert_eq!(
+            items_est[0]["range"]["start"],
+            json!({"line": 2, "column": 5})
+        );
+        assert_eq!(
+            items_est[0]["range"]["end"],
+            json!({"line": 2, "column": 9})
+        );
+
+        // Inside `@sta|rted(old)` (col 18 is after `a`): range covers `@started`, insertText is `@started`.
+        let res_started = app.on_completion(&json!({
+            "document": 2,
+            "revision": 4,
+            "position": { "line": 2, "column": 18 },
+            "trigger": "invoked"
+        }));
+        let items_started = res_started["items"].as_array().unwrap();
+        let started = items_started
+            .iter()
+            .find(|i| i["label"] == "@started")
+            .expect("@started name-only candidate");
+        assert_eq!(started["insertText"], json!("@started"));
+        assert_eq!(started["range"]["start"], json!({"line": 2, "column": 14}));
+        assert_eq!(started["range"]["end"], json!({"line": 2, "column": 22}));
+
+        // Custom hyphenated tag `@client-hi|` (col 38) and dotted `@v1.2|` (col 44) must return empty.
+        let res_hyphen = app.on_completion(&json!({
+            "document": 2,
+            "revision": 4,
+            "position": { "line": 2, "column": 38 },
+            "trigger": "invoked"
+        }));
+        assert_eq!(res_hyphen["items"].as_array().unwrap().len(), 0);
+
+        let res_dot = app.on_completion(&json!({
+            "document": 2,
+            "revision": 4,
+            "position": { "line": 2, "column": 44 },
+            "trigger": "invoked"
+        }));
+        assert_eq!(res_dot["items"].as_array().unwrap().len(), 0);
+
+        // Middle of `@hi|gh` on CRLF line: range covers `@high` cleanly (`45..50`).
+        let res_mid = app.on_completion(&json!({
+            "document": 2,
+            "revision": 4,
+            "position": { "line": 2, "column": 48 },
+            "trigger": "invoked"
+        }));
+        let items_mid = res_mid["items"].as_array().unwrap();
+        assert_eq!(
+            items_mid[0]["range"]["start"],
+            json!({"line": 2, "column": 45})
+        );
+        assert_eq!(
+            items_mid[0]["range"]["end"],
+            json!({"line": 2, "column": 50})
+        );
+
+        // Missing or invalid revision must return empty.
+        let res_missing_rev = app.on_completion(&json!({
+            "document": 2,
+            "position": { "line": 2, "column": 48 },
+            "trigger": "invoked"
+        }));
+        assert_eq!(res_missing_rev["items"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn closing_old_workspace_doc_does_not_pollute_new_workspace_disk_todos() {
+        let base = std::env::temp_dir().join(format!("winc_todo_ws_switch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws_a = base.join("ws_a");
+        let ws_b = base.join("ws_b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let a_file = ws_a.join("sample.todo");
+        fs::write(&a_file, "A:\n  ☐ Old task\n").unwrap();
+
+        let (mut app, out) = test_app();
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": ws_a.to_string_lossy() }),
+        );
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 1,
+                "revision": 1,
+                "name": "sample.todo",
+                "path": a_file.to_string_lossy(),
+                "text": "A:\n  ☐ Old task\n"
+            }),
+        );
+        // Switch to empty workspace B, then close A's document.
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": ws_b.to_string_lossy() }),
+        );
+        app.handle_notification("winc/documentClosed", json!({ "document": 1 }));
+
+        assert!(app.disk_todos.is_empty());
+
+        out.lock().unwrap().clear();
+        app.handle_notification("winc/action", json!({ "action": "open-todo" }));
+        let frames = decode_frames(&out.lock().unwrap());
+        // Must prompt to create in ws_b, NOT open ws_a/sample.todo.
+        assert!(
+            frames
+                .iter()
+                .any(|m| m.get("method") == Some(&json!("winc/showPick")))
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|m| m.get("method") == Some(&json!("winc/openFile")))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overview_ignores_remote_docs_and_deduplicates_normalized_paths_and_partial_subtrees() {
+        let base = std::env::temp_dir().join(format!("winc_todo_ov_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("mono");
+        let sub = proj.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let root_todo = proj.join("TODO");
+        let sub_todo = sub.join("sub.todo");
+        fs::write(&root_todo, "Root:\n  ☐ Root item @critical\n").unwrap();
+        fs::write(&sub_todo, "Sub:\n  ☐ Sub item\n").unwrap();
+
+        let (mut app, _) = test_app();
+        let cfg = Config::default();
+        app.overview_open = true;
+        app.projects_loaded = true;
+        app.projects_list = vec![ProjectInfo {
+            path: proj.to_string_lossy().into_owned(),
+            remote: None,
+            name: "mono".to_owned(),
+            pinned: false,
+            opened_at: None,
+            window: Some(1),
+        }];
+        app.rescan_projects_bundles();
+        assert_eq!(app.projects_bundles[0].files.len(), 2);
+        assert_eq!(app.projects_bundles[0].critical_count, 1);
+
+        // Opening equivalent `./TODO` must update in-place without duplicating.
+        let dot_path = proj.join(".").join("TODO").to_string_lossy().into_owned();
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 5,
+                "revision": 1,
+                "name": "TODO",
+                "path": dot_path,
+                "text": "Root:\n  ☐ Root item @critical\n"
+            }),
+        );
+        assert_eq!(app.projects_bundles[0].files.len(), 2);
+        assert_eq!(app.projects_bundles[0].critical_count, 1);
+
+        // Opening a REMOTE document with the exact same path must NOT touch local overview bundle.
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 6,
+                "revision": 1,
+                "name": "TODO",
+                "path": root_todo.to_string_lossy(),
+                "remote": "ssh://devbox",
+                "text": "Remote:\n  ☐ Remote crit 1 @critical\n  ☐ Remote crit 2 @critical\n"
+            }),
+        );
+        assert_eq!(app.projects_bundles[0].files.len(), 2);
+        assert_eq!(app.projects_bundles[0].critical_count, 1);
+
+        // Setting workspace to the `sub` subdir and rescanning must preserve sibling `mono/TODO`.
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": sub.to_string_lossy() }),
+        );
+        assert_eq!(app.projects_bundles[0].files.len(), 2);
+        assert_eq!(app.projects_bundles[0].critical_count, 1);
+
+        // Adding/removing folders refreshes overview without error.
+        let _ = cfg;
+        app.handle_notification(
+            "winc/foldersChanged",
+            json!({ "folders": [{ "path": proj.to_string_lossy() }] }),
+        );
+        assert_eq!(app.projects_bundles[0].files.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_file_embedded_rescan_defers_when_hidden_and_coalesces_in_background() {
+        let base =
+            std::env::temp_dir().join(format!("winc_todo_emb_single_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let big = base.join("big.rs");
+        let small = base.join("small.rs");
+        fs::write(&small, "// TODO: small item\n").unwrap();
+        fs::write(&big, "// TODO: initial\n").unwrap();
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::new(SharedBuffer(Arc::clone(&out)));
+        let (tx, rx) = crate::protocol::event_channel();
+        let mut app = App::with_event_tx(host, tx);
+
+        // Initial workspace change triggers 1 background scan.
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": base.to_string_lossy() }),
+        );
+        assert_eq!(app.embedded_full_scan_count, 1);
+        let Incoming::EmbeddedScanComplete { generation, result } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected initial EmbeddedScanComplete");
+        };
+        app.handle_embedded_scan_complete(generation, result);
+        assert!(!app.embedded_truncated_by_matches);
+        assert_eq!(
+            app.embedded_files
+                .iter()
+                .map(|f| f.items.len())
+                .sum::<usize>(),
+            2
+        );
+
+        // Save big.rs with 600 TODOs while sidebar is closed -> clamps to 500 in O(1), ZERO full rescans.
+        let many: String = (0..600).map(|i| format!("// TODO: item {i}\n")).collect();
+        fs::write(&big, &many).unwrap();
+        app.handle_notification(
+            "winc/documentSaved",
+            json!({ "path": big.to_string_lossy() }),
+        );
+        let total_after_big: usize = app.embedded_files.iter().map(|f| f.items.len()).sum();
+        assert_eq!(total_after_big, MAX_TOTAL_MATCHES);
+        assert!(app.embedded_truncated_by_matches);
+        assert_eq!(app.embedded_full_scan_count, 1);
+
+        // Shrink big.rs back to 1 TODO and send 3 rapid saves while Code tab is NOT open ->
+        // must NOT trigger any full workspace scan on the message loop, only mark dirty.
+        fs::write(&big, "// TODO: trimmed\n").unwrap();
+        for _ in 0..3 {
+            app.handle_notification(
+                "winc/documentSaved",
+                json!({ "path": big.to_string_lossy() }),
+            );
+        }
+        assert_eq!(app.embedded_full_scan_count, 1);
+        assert!(app.embedded_dirty);
+
+        // Open sidebar and switch to Code tab (tab 3) -> flushes dirty state with 1 background scan.
+        app.handle_notification("winc/pageOpened", json!({ "page": SIDEBAR_PAGE_ID }));
+        assert_eq!(app.embedded_full_scan_count, 1); // still on tab 0 (Doing)
+        app.handle_notification(
+            "winc/change",
+            json!({ "page": SIDEBAR_PAGE_ID, "id": "todo-tabs", "selected": 3 }),
+        );
+        assert_eq!(app.embedded_full_scan_count, 2);
+        assert!(app.embedded_worker_gen.is_some());
+
+        // While scan #2 is in flight, multiple saves record dirty paths without spawning extra threads.
+        app.handle_notification(
+            "winc/documentSaved",
+            json!({ "path": big.to_string_lossy() }),
+        );
+        app.handle_notification(
+            "winc/documentSaved",
+            json!({ "path": small.to_string_lossy() }),
+        );
+        assert_eq!(app.embedded_full_scan_count, 2);
+        assert_eq!(app.embedded_dirty_paths.len(), 2);
+
+        // Deliver scan #2 completion -> applies result + re-applies dirty paths, and since scan #2
+        // itself saw the trimmed workspace (not truncated), no redundant scan #3 is needed.
+        let Incoming::EmbeddedScanComplete { generation, result } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected scan #2 EmbeddedScanComplete");
+        };
+        app.handle_embedded_scan_complete(generation, result);
+        assert_eq!(app.embedded_full_scan_count, 2);
+        assert_eq!(
+            app.embedded_files
+                .iter()
+                .map(|f| f.items.len())
+                .sum::<usize>(),
+            2
+        );
+        assert!(!app.embedded_truncated_by_matches);
+        assert!(!app.embedded_truncated_by_files);
+
+        // Stale-generation completion must be discarded cleanly.
+        app.handle_embedded_scan_complete(
+            generation.wrapping_sub(1),
+            EmbeddedScanResult {
+                files: Vec::new(),
+                files_scanned: 2000,
+                total_matches: 500,
+                truncated_by_files: true,
+                truncated_by_matches: true,
+            },
+        );
+        assert!(!app.embedded_truncated_by_files);
+        assert_eq!(app.embedded_files.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overview_preserves_open_buffer_absent_from_disk_across_rescan_and_folders_changed() {
+        let base = std::env::temp_dir().join(format!("winc_todo_ov_mem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let disk_todo = base.join("TODO");
+        let ghost_todo = base.join("unsaved.todo");
+        fs::write(&disk_todo, "Disk:\n  ☐ Disk crit @critical\n").unwrap();
+
+        let (mut app, _) = test_app();
+        app.overview_open = true;
+        app.projects_loaded = true;
+        app.workspace_root = Some(base.clone());
+        app.projects_list = vec![ProjectInfo {
+            path: base.to_string_lossy().into_owned(),
+            remote: None,
+            name: "demo".to_owned(),
+            pinned: false,
+            opened_at: None,
+            window: Some(1),
+        }];
+        app.rescan_projects_bundles();
+        assert_eq!(app.projects_bundles[0].critical_count, 1);
+
+        // Open a todo buffer whose path does not exist on disk.
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 42,
+                "revision": 1,
+                "name": "unsaved.todo",
+                "path": ghost_todo.to_string_lossy(),
+                "text": "Memory:\n  ☐ Unsaved crit @critical\n"
+            }),
+        );
+        assert_eq!(app.projects_bundles[0].critical_count, 2);
+
+        // Full rescan and foldersChanged must both preserve the open in-memory buffer.
+        app.handle_notification("winc/filesChanged", json!({ "rescan": true }));
+        assert_eq!(app.projects_bundles[0].critical_count, 2);
+
+        app.handle_notification("winc/foldersChanged", json!({ "folders": [] }));
+        assert_eq!(app.projects_bundles[0].critical_count, 2);
+
+        // Manual refresh / rescan_projects_bundles must also preserve it.
+        app.rescan_projects_bundles();
+        assert_eq!(app.projects_bundles[0].critical_count, 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_docs_do_not_shadow_local_sidebar_todos_or_match_active_file_only_code() {
+        let base =
+            std::env::temp_dir().join(format!("winc_todo_remote_iso_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let local_todo = base.join("TODO");
+        let local_code = base.join("main.rs");
+        fs::write(&local_todo, "Local:\n  ☐ Local task @critical\n").unwrap();
+        fs::write(&local_code, "// TODO: local code todo\n").unwrap();
+
+        let (mut app, out) = test_app();
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": base.to_string_lossy() }),
+        );
+        // Open a REMOTE todo with the exact same path string as local_todo.
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 99,
+                "revision": 1,
+                "name": "TODO",
+                "path": local_todo.to_string_lossy(),
+                "remote": "ssh://remote-host",
+                "text": "Remote:\n  ☐ Remote task\n"
+            }),
+        );
+        let sources = app.unified_todo_sources();
+        assert_eq!(sources.len(), 2);
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.remote.is_none() && s.parsed.critical_tasks().len() == 1)
+        );
+
+        // Activate a REMOTE editor with the exact same path string as local_code + enable Active file only.
+        app.sidebar_open = true;
+        app.sidebar_tab = 3;
+        app.embedded_active_only = true;
+        out.lock().unwrap().clear();
+        app.handle_notification(
+            "winc/activeEditorChanged",
+            json!({
+                "path": local_code.to_string_lossy(),
+                "remote": "ssh://remote-host"
+            }),
+        );
+        assert!(app.active_file_path.is_none());
+        let frames = decode_frames(&out.lock().unwrap());
+        let render = frames
+            .iter()
+            .rfind(|m| m.get("method") == Some(&json!("winc/render")))
+            .expect("sidebar render");
+        assert!(!render.to_string().contains("local code todo"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn in_flight_untruncated_scan_does_not_overwrite_concurrent_save() {
+        let base = std::env::temp_dir().join(format!("winc_todo_race_save_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file_a = base.join("a.rs");
+        fs::write(&file_a, "// TODO: old snapshot\n").unwrap();
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::new(SharedBuffer(Arc::clone(&out)));
+        let (tx, rx) = crate::protocol::event_channel();
+        let mut app = App::with_event_tx(host, tx);
+
+        // 1. Start initial untruncated background scan; wait until stale snapshot is ready in `rx`
+        //    without delivering it to `app` yet (simulates background scan still in flight).
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": base.to_string_lossy() }),
+        );
+        let Incoming::EmbeddedScanComplete { generation, result } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected stale EmbeddedScanComplete");
+        };
+        assert_eq!(result.files[0].items[0].text, "old snapshot");
+        assert!(!app.embedded_truncated_by_files && !app.embedded_truncated_by_matches);
+
+        // 2. User edits & saves `a.rs` with new TODO while initial scan has not completed yet.
+        fs::write(&file_a, "// TODO: brand new todo\n").unwrap();
+        app.handle_notification(
+            "winc/documentSaved",
+            json!({ "path": file_a.to_string_lossy() }),
+        );
+        assert_eq!(app.embedded_files[0].items[0].text, "brand new todo");
+
+        // 3. Stale scan completes -> must NOT overwrite the freshly saved TODO.
+        app.handle_embedded_scan_complete(generation, result);
+        assert_eq!(app.embedded_files.len(), 1);
+        assert_eq!(app.embedded_files[0].items[0].text, "brand new todo");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rapid_full_rescans_cancel_and_coalesce_to_single_worker() {
+        let base =
+            std::env::temp_dir().join(format!("winc_todo_single_worker_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.rs"), "// TODO: initial\n").unwrap();
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::new(SharedBuffer(Arc::clone(&out)));
+        let (tx, rx) = crate::protocol::event_channel();
+        let mut app = App::with_event_tx(host, tx);
+
+        // Trigger initial scan (worker #1).
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": base.to_string_lossy() }),
+        );
+        assert_eq!(app.embedded_full_scan_count, 1);
+        let worker1_cancel = Arc::clone(app.embedded_scan_cancel.as_ref().unwrap());
+        let Incoming::EmbeddedScanComplete {
+            generation: g1,
+            result: r1,
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected worker #1 EmbeddedScanComplete");
+        };
+
+        // Trigger 3 rapid full rescans before worker #1 finishes -> must cancel worker #1 and
+        // NOT spawn parallel threads.
+        fs::write(base.join("a.rs"), "// TODO: latest\n").unwrap();
+        app.rescan_embedded();
+        app.rescan_embedded();
+        app.rescan_embedded();
+        assert_eq!(app.embedded_full_scan_count, 1);
+        assert!(worker1_cancel.load(Ordering::Relaxed));
+        assert!(app.embedded_rescan_queued);
+
+        // Delivering cancelled worker #1 discards its stale result and launches ONE coalesced worker #2.
+        app.handle_embedded_scan_complete(g1, r1);
+        assert_eq!(app.embedded_full_scan_count, 2);
+        let Incoming::EmbeddedScanComplete {
+            generation: g2,
+            result: r2,
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected worker #2 EmbeddedScanComplete");
+        };
+        app.handle_embedded_scan_complete(g2, r2);
+        assert_eq!(app.embedded_files[0].items[0].text, "latest");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_phase_dirty_replay_frees_quota_before_reapplying_growing_files() {
+        let base = std::env::temp_dir().join(format!("winc_todo_two_phase_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Name the growing file lexicographically BEFORE the shrinking file to catch order bugs.
+        let grow = base.join("a_grow.rs");
+        let shrink = base.join("z_shrink.rs");
+        fs::write(&grow, "// TODO: grow-1\n").unwrap();
+        let initial_499: String = (0..499).map(|i| format!("// TODO: shrink-{i}\n")).collect();
+        fs::write(&shrink, &initial_499).unwrap();
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::new(SharedBuffer(Arc::clone(&out)));
+        let (tx, rx) = crate::protocol::event_channel();
+        let mut app = App::with_event_tx(host, tx);
+
+        // Background scan captures exact 500-match (1 + 499), untruncated snapshot.
+        app.handle_notification(
+            "winc/workspaceChanged",
+            json!({ "path": base.to_string_lossy() }),
+        );
+        let Incoming::EmbeddedScanComplete { generation, result } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected 500-match snapshot");
+        };
+        assert_eq!(result.total_matches, MAX_TOTAL_MATCHES);
+        assert!(!result.truncated_by_matches);
+        assert!(!result.truncated_by_files);
+
+        // During scan: a_grow grows 1 -> 2, z_shrink shrinks 499 -> 0 (final total = 2).
+        fs::write(&grow, "// TODO: grow-1\n// TODO: grow-2\n").unwrap();
+        fs::write(&shrink, "fn clean() {}\n").unwrap();
+        app.handle_notification(
+            "winc/documentSaved",
+            json!({ "path": grow.to_string_lossy() }),
+        );
+        app.handle_notification(
+            "winc/documentSaved",
+            json!({ "path": shrink.to_string_lossy() }),
+        );
+
+        // Deliver the 500-match snapshot -> two-phase replay must yield 2 matches and NOT truncate.
+        app.handle_embedded_scan_complete(generation, result);
+        let total: usize = app.embedded_files.iter().map(|f| f.items.len()).sum();
+        assert_eq!(total, 2);
+        assert!(!app.embedded_truncated_by_matches);
+        assert!(!app.embedded_truncated_by_files);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

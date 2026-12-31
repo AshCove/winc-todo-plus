@@ -81,6 +81,12 @@ impl TodoAction {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveOutcome {
+    pub edits: Vec<TextEdit>,
+    pub skipped_with_open_subtasks: usize,
+}
+
 /// Computes edits for `action` on `text` for the given 1-based inclusive line ranges.
 pub fn apply_action(
     text: &str,
@@ -90,7 +96,7 @@ pub fn apply_action(
     now: NaiveDateTime,
 ) -> Vec<TextEdit> {
     if action == TodoAction::Archive {
-        return archive_finished(text, config);
+        return archive_finished_with_report(text, config).edits;
     }
     if action == TodoAction::SortPriority {
         return sort_tasks_by_priority(text, config);
@@ -400,12 +406,13 @@ fn sort_tasks_by_priority(text: &str, config: &Config) -> Vec<TextEdit> {
     }
 }
 
-fn archive_finished(text: &str, config: &Config) -> Vec<TextEdit> {
+pub fn archive_finished_with_report(text: &str, config: &Config) -> ArchiveOutcome {
     let doc = ParsedDoc::parse(text, config);
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
 
     let mut skip = vec![false; doc.lines.len()];
     let mut archived_entries: Vec<String> = Vec::new();
+    let mut skipped_with_open_subtasks = 0usize;
 
     let mut i = 0;
     while i < doc.lines.len() {
@@ -414,6 +421,56 @@ fn archive_finished(text: &str, config: &Config) -> Vec<TextEdit> {
             && matches!(task.state, TaskState::Done | TaskState::Cancelled)
         {
             let root_indent = task.indent_width;
+
+            // 1. Find the contiguous indented block that would move with this task.
+            let mut block_end = i + 1;
+            while block_end < doc.lines.len() {
+                match &doc.lines[block_end].kind {
+                    LineKind::Empty | LineKind::ArchiveHeader => break,
+                    _ => {
+                        let (child_indent_str, _) = split_indent(&doc.lines[block_end].raw);
+                        if indent_columns(child_indent_str) > root_indent {
+                            block_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 2. Check for any unfinished descendant subtask, including across blank lines,
+            // so archiving never hides or orphans unfinished subtasks.
+            let mut has_open_subtask = false;
+            let mut scan = i + 1;
+            while scan < doc.lines.len() {
+                match &doc.lines[scan].kind {
+                    LineKind::ArchiveHeader => break,
+                    LineKind::Empty => {
+                        scan += 1;
+                    }
+                    kind => {
+                        let (child_indent_str, _) = split_indent(&doc.lines[scan].raw);
+                        if indent_columns(child_indent_str) > root_indent {
+                            if let LineKind::Task(child) = kind
+                                && child.state == TaskState::Open
+                            {
+                                has_open_subtask = true;
+                                break;
+                            }
+                            scan += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if has_open_subtask {
+                skipped_with_open_subtasks += 1;
+                i += 1;
+                continue;
+            }
+
             skip[i] = true;
 
             let mut root_line = format!("{}{}", config.indentation, doc.lines[i].raw.trim_start());
@@ -423,37 +480,29 @@ fn archive_finished(text: &str, config: &Config) -> Vec<TextEdit> {
             }
             archived_entries.push(root_line);
 
-            let mut j = i + 1;
-            while j < doc.lines.len() {
-                match &doc.lines[j].kind {
-                    LineKind::Empty | LineKind::ArchiveHeader => break,
-                    _ => {
-                        let (child_indent_str, child_rest) = split_indent(&doc.lines[j].raw);
-                        let child_indent = indent_columns(child_indent_str);
-                        if child_indent > root_indent {
-                            skip[j] = true;
-                            let extra_spaces = child_indent.saturating_sub(root_indent);
-                            archived_entries.push(format!(
-                                "{}{}{}",
-                                config.indentation,
-                                " ".repeat(extra_spaces),
-                                child_rest
-                            ));
-                            j += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+            for (j, child_line) in doc.lines.iter().enumerate().take(block_end).skip(i + 1) {
+                let (child_indent_str, child_rest) = split_indent(&child_line.raw);
+                let child_indent = indent_columns(child_indent_str);
+                skip[j] = true;
+                let extra_spaces = child_indent.saturating_sub(root_indent);
+                archived_entries.push(format!(
+                    "{}{}{}",
+                    config.indentation,
+                    " ".repeat(extra_spaces),
+                    child_rest
+                ));
             }
-            i = j;
+            i = block_end;
             continue;
         }
         i += 1;
     }
 
     if archived_entries.is_empty() {
-        return Vec::new();
+        return ArchiveOutcome {
+            edits: Vec::new(),
+            skipped_with_open_subtasks,
+        };
     }
 
     let mut out_lines: Vec<String> =
@@ -491,10 +540,14 @@ fn archive_finished(text: &str, config: &Config) -> Vec<TextEdit> {
         new_text.push_str(eol);
     }
 
-    if new_text == text {
+    let edits = if new_text == text {
         Vec::new()
     } else {
         vec![TextEdit::replace_document(text, new_text)]
+    };
+    ArchiveOutcome {
+        edits,
+        skipped_with_open_subtasks,
     }
 }
 
@@ -618,6 +671,65 @@ mod tests {
             archived,
             "Backend:\n  ☐ Open item\n\nArchive:\n  ✔ Shipped API @done(26-12-30 15:00) @project(Backend)\n  ✘ Cancelled task @cancelled(26-12-30 15:10) @project(Backend)\n"
         );
+    }
+
+    #[test]
+    fn archive_keeps_finished_parent_when_unfinished_subtask_exists() {
+        let cfg = Config::default();
+        let src = "\
+Backend:
+  ✔ Release v1 @done(26-12-30 15:00)
+    ☐ Write migration guide @critical
+    ✔ Update changelog @done(26-12-30 14:50)
+  ✔ Purely done task @done(26-12-30 14:00)
+    note attached
+    ✔ Finished subtask @done(26-12-30 13:50)
+";
+        let report = archive_finished_with_report(src, &cfg);
+        assert_eq!(report.skipped_with_open_subtasks, 1);
+        let archived = apply_edits_in_memory(src, &report.edits);
+        let expected = "\
+Backend:
+  ✔ Release v1 @done(26-12-30 15:00)
+    ☐ Write migration guide @critical
+
+Archive:
+  ✔ Update changelog @done(26-12-30 14:50) @project(Backend)
+  ✔ Purely done task @done(26-12-30 14:00) @project(Backend)
+    note attached
+    ✔ Finished subtask @done(26-12-30 13:50)
+";
+        assert_eq!(archived, expected);
+    }
+
+    #[test]
+    fn archive_keeps_nested_ancestors_of_unfinished_grandchild() {
+        let cfg = Config::default();
+        let src = "\
+Sprint:
+  ✔ Epic @done(26-12-30 15:00)
+    ✔ Story @done(26-12-30 14:50)
+      ☐ Remaining subtask @started(26-12-30 14:55)
+";
+        let report = archive_finished_with_report(src, &cfg);
+        assert!(report.edits.is_empty());
+        assert_eq!(report.skipped_with_open_subtasks, 2);
+    }
+
+    #[test]
+    fn archive_keeps_parent_when_unfinished_subtask_follows_blank_line_or_cancelled_parent() {
+        let cfg = Config::default();
+        let src = "\
+Backend:
+  ✔ Release @done(26-12-30 15:00)
+
+    ☐ Write migration guide @critical
+  ✘ Cancelled epic @cancelled(26-12-30 15:05)
+    ☐ Still open follow-up
+";
+        let report = archive_finished_with_report(src, &cfg);
+        assert!(report.edits.is_empty());
+        assert_eq!(report.skipped_with_open_subtasks, 2);
     }
 
     #[test]

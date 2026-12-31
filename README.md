@@ -16,13 +16,13 @@ A native Rust **code plugin** for [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Wi
    - Ensure the **Plugins** module is enabled in Winc Settings.
    - Open **Settings → Plugins → Add Plugin → Load Development Plugin** and select `plugins/todo-plus/`.
    - Approve permissions (`process`, `file: workspace`, `edit`, `projects`).
-3. Open [sample.todo](sample.todo) or press `Alt+Shift+T` to open/create a workspace `TODO`:
+3. Open [sample.todo](sample.todo) or click **Todo: Open or Create TODO** in the status bar / sidebar (or press `Alt+Shift+T` inside a `.todo` file):
    - `Cmd+Enter` / `Ctrl+Enter` / `Alt+Enter`: Toggle Box (`☐`) with smart indent inheritance
    - `Alt+S`: Toggle Start (`@started(...)`)
    - `Alt+D`: Toggle Done (`✔`, `@done(...)`, auto `@lasted(...)`)
    - `Alt+C`: Toggle Cancelled (`✘`, `@cancelled(...)`)
    - `Alt+Shift+S`: Sort tasks by priority
-   - `Shift+Cmd+A` / `Shift+Ctrl+A`: Archive finished items under `Archive:`
+   - `Alt+A`: Archive finished items under `Archive:`
    - `Alt+Shift+P`: Open **Todo++ Projects Overview** tab
    - Type `@` for tag autocomplete (`@critical`, `@high`, `@today`, `@doing`, `@est(...)`)
    - Open the **Todo++** sidebar (`Doing`, `Critical`, `Files`, `Code`)

@@ -1,12 +1,13 @@
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
 use crate::parser::ParsedDoc;
 
 const MAX_SCAN_DEPTH: usize = 12;
-const MAX_TODO_FILES: usize = 256;
+pub const MAX_TODO_FILES: usize = 256;
 const MAX_TODO_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub const IGNORED_DIRS: &[&str] = &[
@@ -43,6 +44,33 @@ pub struct DiskTodoFile {
     pub display: String,
     pub text: String,
     pub parsed: ParsedDoc,
+}
+
+/// Lexically normalizes `.` and `..` segments without touching the filesystem.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+pub fn normalize_path_str(path: &str) -> String {
+    normalize_path(Path::new(path))
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn is_ignored_dir_name(name: &str) -> bool {
@@ -147,70 +175,121 @@ fn walk_todo_dir(
         if !meta.is_file() || meta.len() > MAX_TODO_FILE_BYTES || !is_todo_file(&path) {
             continue;
         }
-        if !seen.insert(path.clone()) {
+        let normalized = normalize_path(&path);
+        if !seen.insert(normalized.clone()) {
             continue;
         }
-        if let Some(file) = load_todo_file(&path, roots, config) {
+        if let Some(file) = load_todo_file(&normalized, roots, config) {
             out.push(file);
         }
     }
 }
 
 pub fn load_todo_file(path: &Path, roots: &[PathBuf], config: &Config) -> Option<DiskTodoFile> {
-    let meta = fs::metadata(path).ok()?;
+    let normalized = normalize_path(path);
+    let meta = fs::metadata(&normalized).ok()?;
     if !meta.is_file() || meta.len() > MAX_TODO_FILE_BYTES {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
+    let text = fs::read_to_string(&normalized).ok()?;
     let parsed = ParsedDoc::parse(&text, config);
     Some(DiskTodoFile {
-        path: path.to_string_lossy().into_owned(),
-        display: relative_display(path, roots),
+        path: normalized.to_string_lossy().into_owned(),
+        display: relative_display(&normalized, roots),
         text,
         parsed,
     })
 }
 
-/// Finds an existing todo file in `roots`, or creates a default todo file in the first root.
-pub fn find_or_create_default_todo(
+fn sanitize_default_file_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(format!("Invalid default todo file name: {name:?}"));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err(format!("Invalid default todo file name: {name:?}")),
+    }
+}
+
+/// Finds an existing todo file inside `roots` without creating any file on disk.
+pub fn find_existing_todo(
     roots: &[PathBuf],
     config: &Config,
     existing: &[DiskTodoFile],
-) -> Result<(PathBuf, bool), String> {
-    let Some(root) = roots.first() else {
-        return Err("No workspace folder is currently open".to_owned());
-    };
+) -> Option<PathBuf> {
+    let root = roots.first()?;
 
     // 1. Prefer configured default filename right at workspace root.
-    let preferred = root.join(&config.default_file_name);
-    if preferred.is_file() {
-        return Ok((preferred, false));
+    if let Ok(file_name) = sanitize_default_file_name(&config.default_file_name) {
+        let preferred = normalize_path(&root.join(file_name));
+        if preferred.is_file() {
+            return Some(preferred);
+        }
     }
 
     // 2. Otherwise prefer any existing root-level todo file.
     for candidate in ["TODO", "todo.todo", "TODO.todo", "todolist.txt"] {
-        let p = root.join(candidate);
+        let p = normalize_path(&root.join(candidate));
         if p.is_file() {
-            return Ok((p, false));
+            return Some(p);
         }
     }
 
-    // 3. Otherwise pick the shallowest discovered todo file in the workspace.
-    if let Some(first) = existing
+    // 3. Otherwise pick the shallowest discovered todo file that belongs to current `roots` and still exists.
+    existing
         .iter()
+        .filter(|f| {
+            let p = normalize_path(Path::new(&f.path));
+            p.is_file() && roots.iter().any(|r| p.starts_with(normalize_path(r)))
+        })
         .min_by_key(|f| (f.display.matches('/').count(), f.display.clone()))
-    {
-        return Ok((PathBuf::from(&first.path), false));
-    }
+        .map(|first| normalize_path(Path::new(&first.path)))
+}
 
-    // 4. Create a new starter TODO file in the workspace root.
+/// Returns the target path for creating a starter TODO file in the workspace root (does not write).
+pub fn default_todo_target(roots: &[PathBuf], config: &Config) -> Result<PathBuf, String> {
+    let Some(root) = roots.first() else {
+        return Err("No workspace folder is currently open".to_owned());
+    };
+    let file_name = sanitize_default_file_name(&config.default_file_name)?;
+    Ok(normalize_path(&root.join(file_name)))
+}
+
+/// Atomically creates a starter TODO file at `path` using `create_new(true)`.
+/// Returns `Ok(true)` if newly created, `Ok(false)` if a regular file already existed.
+/// Refuses to overwrite or follow symlinks/non-regular targets.
+pub fn create_default_todo(path: &Path, config: &Config) -> Result<bool, String> {
     let starter = format!(
         "\nTodo:\n{}{} First task\n",
         config.indentation, config.box_symbol
     );
-    fs::write(&preferred, starter)
-        .map_err(|e| format!("Failed to create {}: {e}", preferred.display()))?;
-    Ok((preferred, true))
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(starter.as_bytes())
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
+            if meta.file_type().is_file() {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "Refused to create or open non-regular target: {}",
+                    path.display()
+                ))
+            }
+        }
+        Err(err) => Err(format!("Failed to create {}: {err}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +325,65 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].display, "TODO");
         assert_eq!(files[1].display, "docs/sprint.todo");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_default_todo_is_atomic_and_never_overwrites_or_follows_dangling_symlink() {
+        let base =
+            std::env::temp_dir().join(format!("winc_todo_create_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cfg = Config::default();
+
+        // 1. Fresh creation succeeds and writes starter content.
+        let target = base.join("TODO");
+        assert!(create_default_todo(&target, &cfg).unwrap());
+        let original = "Keep:\n  ☐ Important user task\n";
+        fs::write(&target, original).unwrap();
+
+        // 2. Existing regular file is NOT overwritten.
+        assert!(!create_default_todo(&target, &cfg).unwrap());
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+        // 3. Invalid default file name containing path traversal is rejected.
+        let bad_cfg = Config {
+            default_file_name: "../escape.todo".to_owned(),
+            ..Config::default()
+        };
+        assert!(default_todo_target(std::slice::from_ref(&base), &bad_cfg).is_err());
+
+        // 4. Dangling symlink must NOT be followed or overwritten (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = base.join("outside.txt");
+            let link = base.join("LINK_TODO");
+            symlink(&outside, &link).unwrap();
+            assert!(create_default_todo(&link, &cfg).is_err());
+            assert!(!outside.exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_existing_todo_ignores_files_outside_current_roots() {
+        let base =
+            std::env::temp_dir().join(format!("winc_todo_scope_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws_a = base.join("ws_a");
+        let ws_b = base.join("ws_b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let a_todo = ws_a.join("sample.todo");
+        fs::write(&a_todo, "A:\n  ☐ Old workspace task\n").unwrap();
+
+        let cfg = Config::default();
+        let stale_disk = vec![load_todo_file(&a_todo, std::slice::from_ref(&ws_a), &cfg).unwrap()];
+
+        assert!(find_existing_todo(std::slice::from_ref(&ws_b), &cfg, &stale_disk).is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

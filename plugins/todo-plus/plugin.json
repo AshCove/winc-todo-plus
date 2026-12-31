@@ -5,7 +5,7 @@
   "id": "ashcove.todo-plus",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "winc": ">=0.4.0",
   "license": "MIT",
   "categories": [
@@ -263,21 +263,9 @@
         "language": "todo"
       },
       {
-        "key": "shift+cmd+a",
+        "key": "alt+a",
         "command": "main:ashcove.todo-plus.archive",
-        "language": "todo",
-        "platforms": [
-          "macos"
-        ]
-      },
-      {
-        "key": "shift+ctrl+a",
-        "command": "main:ashcove.todo-plus.archive",
-        "language": "todo",
-        "platforms": [
-          "linux",
-          "windows"
-        ]
+        "language": "todo"
       },
       {
         "key": "alt+shift+s",
@@ -286,7 +274,8 @@
       },
       {
         "key": "alt+shift+t",
-        "command": "main:ashcove.todo-plus.open-todo"
+        "command": "main:ashcove.todo-plus.open-todo",
+        "language": "todo"
       },
       {
         "key": "alt+shift+p",

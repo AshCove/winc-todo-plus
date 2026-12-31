@@ -1,12 +1,15 @@
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::workspace::{is_ignored_dir_name, is_todo_file, relative_display};
+use crate::workspace::{is_ignored_dir_name, is_todo_file, normalize_path, relative_display};
 
 const MAX_SCAN_DEPTH: usize = 12;
-const MAX_SCANNED_FILES: usize = 2_000;
-const MAX_TOTAL_MATCHES: usize = 500;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+pub const MAX_SCANNED_FILES: usize = 2_000;
+pub const MAX_TOTAL_MATCHES: usize = 500;
+pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
 const BINARY_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "svg", "pdf", "zip", "tar", "gz", "tgz",
@@ -34,9 +37,94 @@ pub struct EmbeddedFile {
     pub items: Vec<EmbeddedTodo>,
 }
 
-pub fn scan_workspace_embedded(roots: &[PathBuf], tags: &[String]) -> Vec<EmbeddedFile> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmbeddedScanResult {
+    pub files: Vec<EmbeddedFile>,
+    pub files_scanned: usize,
+    pub total_matches: usize,
+    pub truncated_by_files: bool,
+    pub truncated_by_matches: bool,
+}
+
+struct EmbeddedWalkState<'a> {
+    max_files: usize,
+    max_matches: usize,
+    files_scanned: usize,
+    total_matches: usize,
+    truncated_by_files: bool,
+    truncated_by_matches: bool,
+    cancel: Option<&'a AtomicBool>,
+    seen: HashSet<PathBuf>,
+    out: Vec<EmbeddedFile>,
+}
+
+impl EmbeddedWalkState<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+}
+
+/// Reads a regular UTF-8 text file up to `MAX_FILE_BYTES` without ever allocating for oversized files.
+pub fn read_bounded_code_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_FILE_BYTES
+    {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let cap = (meta.len() as usize).min(MAX_FILE_BYTES as usize);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    let probe_len = bytes.len().min(512);
+    if bytes[..probe_len].contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub fn scan_workspace_embedded(roots: &[PathBuf], tags: &[String]) -> EmbeddedScanResult {
+    scan_workspace_embedded_cancellable(roots, tags, None)
+}
+
+pub fn scan_workspace_embedded_cancellable(
+    roots: &[PathBuf],
+    tags: &[String],
+    cancel: Option<&AtomicBool>,
+) -> EmbeddedScanResult {
+    scan_workspace_embedded_with_limits_cancellable(
+        roots,
+        tags,
+        MAX_SCANNED_FILES,
+        MAX_TOTAL_MATCHES,
+        cancel,
+    )
+}
+
+#[cfg(test)]
+pub fn scan_workspace_embedded_with_limits(
+    roots: &[PathBuf],
+    tags: &[String],
+    max_files: usize,
+    max_matches: usize,
+) -> EmbeddedScanResult {
+    scan_workspace_embedded_with_limits_cancellable(roots, tags, max_files, max_matches, None)
+}
+
+fn scan_workspace_embedded_with_limits_cancellable(
+    roots: &[PathBuf],
+    tags: &[String],
+    max_files: usize,
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> EmbeddedScanResult {
     if tags.is_empty() {
-        return Vec::new();
+        return EmbeddedScanResult::default();
     }
     let normalized_tags: Vec<String> = tags
         .iter()
@@ -44,33 +132,42 @@ pub fn scan_workspace_embedded(roots: &[PathBuf], tags: &[String]) -> Vec<Embedd
         .filter(|t| !t.is_empty())
         .collect();
     if normalized_tags.is_empty() {
-        return Vec::new();
+        return EmbeddedScanResult::default();
     }
 
-    let mut files_scanned = 0usize;
-    let mut total_matches = 0usize;
-    let mut out = Vec::new();
+    let mut state = EmbeddedWalkState {
+        max_files,
+        max_matches,
+        files_scanned: 0,
+        total_matches: 0,
+        truncated_by_files: false,
+        truncated_by_matches: false,
+        cancel,
+        seen: HashSet::new(),
+        out: Vec::new(),
+    };
 
     for root in roots {
+        if state.is_cancelled() {
+            break;
+        }
         if !root.is_dir() {
             continue;
         }
-        walk_embedded_dir(
-            root,
-            0,
-            roots,
-            &normalized_tags,
-            &mut files_scanned,
-            &mut total_matches,
-            &mut out,
-        );
-        if files_scanned >= MAX_SCANNED_FILES || total_matches >= MAX_TOTAL_MATCHES {
+        walk_embedded_dir(root, 0, roots, &normalized_tags, &mut state);
+        if state.is_cancelled() || state.truncated_by_files || state.truncated_by_matches {
             break;
         }
     }
 
-    out.sort_by(|a, b| a.display.cmp(&b.display));
-    out
+    state.out.sort_by(|a, b| a.display.cmp(&b.display));
+    EmbeddedScanResult {
+        files: state.out,
+        files_scanned: state.files_scanned,
+        total_matches: state.total_matches,
+        truncated_by_files: state.truncated_by_files,
+        truncated_by_matches: state.truncated_by_matches,
+    }
 }
 
 fn walk_embedded_dir(
@@ -78,13 +175,12 @@ fn walk_embedded_dir(
     depth: usize,
     roots: &[PathBuf],
     tags: &[String],
-    files_scanned: &mut usize,
-    total_matches: &mut usize,
-    out: &mut Vec<EmbeddedFile>,
+    state: &mut EmbeddedWalkState<'_>,
 ) {
     if depth > MAX_SCAN_DEPTH
-        || *files_scanned >= MAX_SCANNED_FILES
-        || *total_matches >= MAX_TOTAL_MATCHES
+        || state.is_cancelled()
+        || state.truncated_by_files
+        || state.truncated_by_matches
     {
         return;
     }
@@ -97,7 +193,7 @@ fn walk_embedded_dir(
     children.sort();
 
     for path in children {
-        if *files_scanned >= MAX_SCANNED_FILES || *total_matches >= MAX_TOTAL_MATCHES {
+        if state.is_cancelled() || state.truncated_by_files || state.truncated_by_matches {
             return;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -110,15 +206,7 @@ fn walk_embedded_dir(
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && !is_ignored_dir_name(name)
             {
-                walk_embedded_dir(
-                    &path,
-                    depth + 1,
-                    roots,
-                    tags,
-                    files_scanned,
-                    total_matches,
-                    out,
-                );
+                walk_embedded_dir(&path, depth + 1, roots, tags, state);
             }
             continue;
         }
@@ -128,27 +216,35 @@ fn walk_embedded_dir(
         if !should_scan_code_file(&path) {
             continue;
         }
-        *files_scanned += 1;
-
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let probe_len = bytes.len().min(512);
-        if bytes[..probe_len].contains(&0) {
+        let normalized = normalize_path(&path);
+        if !state.seen.insert(normalized.clone()) {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        if state.files_scanned >= state.max_files {
+            state.truncated_by_files = true;
+            return;
+        }
+        if state.total_matches >= state.max_matches {
+            state.truncated_by_matches = true;
+            return;
+        }
+        state.files_scanned += 1;
+
+        let Some(text) = read_bounded_code_file(&normalized) else {
             continue;
         };
 
-        let path_str = path.to_string_lossy().into_owned();
-        let display = relative_display(&path, roots);
-        if let Some(mut file) = scan_text_for_embedded(&path_str, &display, text, tags) {
-            let room = MAX_TOTAL_MATCHES.saturating_sub(*total_matches);
-            file.items.truncate(room);
-            *total_matches += file.items.len();
+        let path_str = normalized.to_string_lossy().into_owned();
+        let display = relative_display(&normalized, roots);
+        if let Some(mut file) = scan_text_for_embedded(&path_str, &display, &text, tags) {
+            let room = state.max_matches.saturating_sub(state.total_matches);
+            if file.items.len() > room {
+                file.items.truncate(room);
+                state.truncated_by_matches = true;
+            }
+            state.total_matches += file.items.len();
             if !file.items.is_empty() {
-                out.push(file);
+                state.out.push(file);
             }
         }
     }
@@ -378,5 +474,77 @@ mod tests {
         assert_eq!(file.items.len(), 1);
         assert_eq!(file.items[0].line, 3);
         assert_eq!(file.items[0].text, "update screenshot");
+    }
+
+    #[test]
+    fn reports_truncation_for_file_and_match_limits() {
+        let base = std::env::temp_dir().join(format!("winc_todo_emb_lim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.rs"), "// TODO: first\n// TODO: second\n").unwrap();
+        fs::write(base.join("b.rs"), "// TODO: third\n// TODO: fourth\n").unwrap();
+        fs::write(base.join("c.rs"), "// TODO: fifth\n").unwrap();
+
+        let t = tags();
+        let roots = std::slice::from_ref(&base);
+
+        // Exact fit: not truncated.
+        let exact = scan_workspace_embedded_with_limits(roots, &t, 3, 5);
+        assert_eq!(exact.total_matches, 5);
+        assert!(!exact.truncated_by_files);
+        assert!(!exact.truncated_by_matches);
+
+        // Hit file limit (2 files scanned, 3rd skipped).
+        let file_cap = scan_workspace_embedded_with_limits(roots, &t, 2, 10);
+        assert_eq!(file_cap.files_scanned, 2);
+        assert!(file_cap.truncated_by_files);
+        assert!(!file_cap.truncated_by_matches);
+
+        // Hit match limit (3 matches out of 5).
+        let match_cap = scan_workspace_embedded_with_limits(roots, &t, 10, 3);
+        assert_eq!(match_cap.total_matches, 3);
+        assert!(match_cap.truncated_by_matches);
+        assert!(!match_cap.truncated_by_files);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deduplicates_files_across_overlapping_workspace_roots() {
+        let base = std::env::temp_dir().join(format!("winc_todo_emb_dup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("main.rs"), "// TODO: only count once\n").unwrap();
+
+        let t = tags();
+        let roots = vec![base.clone(), src.clone()];
+        let scan = scan_workspace_embedded_with_limits(&roots, &t, 10, 10);
+        assert_eq!(scan.files_scanned, 1);
+        assert_eq!(scan.total_matches, 1);
+        assert_eq!(scan.files.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_bounded_code_file_rejects_oversized_files_without_loading_them() {
+        let base = std::env::temp_dir().join(format!("winc_todo_emb_big_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let huge = base.join("huge.rs");
+        let content = vec![b'a'; (MAX_FILE_BYTES as usize) + 64];
+        fs::write(&huge, &content).unwrap();
+
+        assert!(read_bounded_code_file(&huge).is_none());
+
+        let ok = base.join("ok.rs");
+        fs::write(&ok, "// TODO: fits\n").unwrap();
+        assert_eq!(
+            read_bounded_code_file(&ok).as_deref(),
+            Some("// TODO: fits\n")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -77,9 +77,9 @@ fn main() {
     let (tx, rx) = event_channel();
 
     let reader = host.spawn_reader(BufReader::new(io::stdin()), tx.clone());
-    let _ticker = host.spawn_ticker(Duration::from_secs(30), tx);
+    let _ticker = host.spawn_ticker(Duration::from_secs(30), tx.clone());
 
-    let mut app = App::new(host.clone());
+    let mut app = App::with_event_tx(host.clone(), tx);
 
     for event in rx {
         match event {
@@ -88,6 +88,12 @@ fn main() {
             }
             Incoming::Request { id, method, params } => {
                 app.handle_request(id, &method, params);
+            }
+            Incoming::Response { id, result, error } => {
+                app.handle_response(id, result, error);
+            }
+            Incoming::EmbeddedScanComplete { generation, result } => {
+                app.handle_embedded_scan_complete(generation, result);
             }
             Incoming::Tick => {
                 app.on_tick();
