@@ -2004,14 +2004,19 @@ impl App {
         }
         self.sidebar_targets.extend(new_embedded_targets);
 
+        let start_shortcut = if cfg!(target_os = "macos") {
+            "Ctrl+Option+S"
+        } else {
+            "Alt+S"
+        };
         let doing_tab = if doing_items.is_empty() {
             json!({
                 "type": "text",
                 "muted": true,
                 "text": if zh {
-                    "暂无进行中的任务。在 .todo 文件中按 Alt+S 开始一项任务。"
+                    format!("暂无进行中的任务。在 .todo 文件中按 {start_shortcut} 开始一项任务。")
                 } else {
-                    "No active tasks. Press Alt+S on a todo line to start one."
+                    format!("No active tasks. Press {start_shortcut} on a todo line to start one.")
                 }
             })
         } else {

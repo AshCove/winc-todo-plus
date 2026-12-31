@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2
+
+- macOS keybindings: switched letter shortcuts on macOS from `Option+<key>` / `Option+Shift+<key>` to `Ctrl+Option+<key>` (`ctrl+alt+s`, `ctrl+alt+d`, `ctrl+alt+c`, `ctrl+alt+a`, `ctrl+alt+shift+s`, `ctrl+alt+t`, `ctrl+alt+p`) so international macOS keyboard layouts can freely type Option characters (such as `å`, `ą`, `ś`, `ć`). Windows and Linux keep `Alt+<key>` / `Alt+Shift+<key>`.
+- Updated gutter menu hints, empty Doing view hint, and README documentation to display platform-accurate shortcuts.
+
 ## 0.3.1
 
 - Completion: only provide `@` tag completions when the cursor follows a standalone `@` prefix, and return an explicit replace range covering `@...` so normal words are never modified and `@hi` never becomes `@@high`.

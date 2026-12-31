@@ -5,15 +5,15 @@
 ## 核心功能
 
 - **语法高亮**：支持 `.todo`、`.todos`、`.task`、`.tasks`、`.taskpaper`、`TODO`、`todolist.txt`，已完成/已取消行正文自动置灰，保留符号与时间标签高亮。
-- **高效快捷键**：
+- **高效快捷键**（可在 **设置 › 插件 › Todo++ › Shortcuts** 中按需单独自定义）：
   - `Cmd/Ctrl + Enter` 或 `Alt + Enter`：新建 / 切换待办框（`☐`），空行自动继承上下文缩进
-  - `Alt + S`：开始 / 取消开始（自动写入 `@started(YY-MM-DD HH:MM)`）
-  - `Alt + D`：标记完成（`✔` + `@done(...)`，若已开始自动计算 `@lasted(...)`）
-  - `Alt + C`：标记取消（`✘` + `@cancelled(...)`）
-  - `Alt + Shift + S`：按优先级对任务稳定排序（进行中 → `@critical` → `@high`/`@today` → 普通 → `@low` → 已完成 → 已取消）
-  - `Alt + A`：一键归档已完成/已取消项到 `Archive:`，自动附带 `@project(...)`（若已完成任务下仍有未完成子任务则自动保留不移走）
-  - `Alt + Shift + T`（`.todo` 文件内，或在状态栏 / 侧边栏 / 项目菜单中点击）：快速打开工作区 `TODO` 文件（无现有文件时会先弹窗确认再创建）
-  - `Alt + Shift + P`：打开 **Todo++ 跨项目总览** 标签页
+  - `Ctrl + Option + S`（macOS）/ `Alt + S`（Windows/Linux）：开始 / 取消开始（自动写入 `@started(YY-MM-DD HH:MM)`）
+  - `Ctrl + Option + D`（macOS）/ `Alt + D`（Windows/Linux）：标记完成（`✔` + `@done(...)`，若已开始自动计算 `@lasted(...)`）
+  - `Ctrl + Option + C`（macOS）/ `Alt + C`（Windows/Linux）：标记取消（`✘` + `@cancelled(...)`）
+  - `Ctrl + Option + A`（macOS）/ `Alt + A`（Windows/Linux）：一键归档已完成/已取消项到 `Archive:`，自动附带 `@project(...)`（若已完成任务下仍有未完成子任务则自动保留不移走）
+  - `Ctrl + Option + Shift + S`（macOS）/ `Alt + Shift + S`（Windows/Linux）：按优先级对任务稳定排序（进行中 → `@critical` → `@high`/`@today` → 普通 → `@low` → 已完成 → 已取消）
+  - `Ctrl + Option + T`（macOS）/ `Alt + Shift + T`（Windows/Linux，`.todo` 文件内，或在状态栏 / 侧边栏 / 项目菜单中点击）：快速打开工作区 `TODO` 文件（无现有文件时会先弹窗确认再创建）
+  - `Ctrl + Option + P`（macOS）/ `Alt + Shift + P`（Windows/Linux）：打开 **Todo++ 跨项目总览** 标签页
 - **Todo++ 四栏侧边栏**：`进行中（Doing）`、`高优（Critical）`、`文件（Files）`（全工作区自动发现与实时监听）以及 `代码（Code）`（扫描源码 `TODO`/`FIXME`/`HACK`/`BUG` 注释，支持仅看当前文件）。
 - **跨项目待办总览页**：基于 Winc 原生 `winc/getProjects` 聚合最近打开的所有本地项目待办，分 `全部项目` / `全部进行中` / `全部高优` 三栏，支持隐藏空项目、隐藏已完成项与新窗口一键打开目标项目。
 - **编辑器增强**：项目行尾进度统计与 `@est(...)` 汇总、行号栏点击快捷菜单、状态栏实时计时与点击跳转、`@` 标签自动补全。

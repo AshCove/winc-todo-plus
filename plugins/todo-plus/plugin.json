@@ -5,7 +5,7 @@
   "id": "ashcove.todo-plus",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "winc": ">=0.4.0",
   "license": "MIT",
   "categories": [
@@ -248,38 +248,121 @@
         "language": "todo"
       },
       {
+        "key": "ctrl+alt+s",
+        "command": "main:ashcove.todo-plus.toggle-start",
+        "language": "todo",
+        "platforms": [
+          "macos"
+        ]
+      },
+      {
         "key": "alt+s",
         "command": "main:ashcove.todo-plus.toggle-start",
-        "language": "todo"
+        "language": "todo",
+        "platforms": [
+          "linux",
+          "windows"
+        ]
+      },
+      {
+        "key": "ctrl+alt+d",
+        "command": "main:ashcove.todo-plus.toggle-done",
+        "language": "todo",
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "alt+d",
         "command": "main:ashcove.todo-plus.toggle-done",
-        "language": "todo"
+        "language": "todo",
+        "platforms": [
+          "linux",
+          "windows"
+        ]
+      },
+      {
+        "key": "ctrl+alt+c",
+        "command": "main:ashcove.todo-plus.toggle-cancelled",
+        "language": "todo",
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "alt+c",
         "command": "main:ashcove.todo-plus.toggle-cancelled",
-        "language": "todo"
+        "language": "todo",
+        "platforms": [
+          "linux",
+          "windows"
+        ]
+      },
+      {
+        "key": "ctrl+alt+a",
+        "command": "main:ashcove.todo-plus.archive",
+        "language": "todo",
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "alt+a",
         "command": "main:ashcove.todo-plus.archive",
-        "language": "todo"
+        "language": "todo",
+        "platforms": [
+          "linux",
+          "windows"
+        ]
+      },
+      {
+        "key": "ctrl+alt+shift+s",
+        "command": "main:ashcove.todo-plus.sort-priority",
+        "language": "todo",
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "alt+shift+s",
         "command": "main:ashcove.todo-plus.sort-priority",
-        "language": "todo"
+        "language": "todo",
+        "platforms": [
+          "linux",
+          "windows"
+        ]
+      },
+      {
+        "key": "ctrl+alt+t",
+        "command": "main:ashcove.todo-plus.open-todo",
+        "language": "todo",
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "alt+shift+t",
         "command": "main:ashcove.todo-plus.open-todo",
-        "language": "todo"
+        "language": "todo",
+        "platforms": [
+          "linux",
+          "windows"
+        ]
+      },
+      {
+        "key": "ctrl+alt+p",
+        "command": "page:ashcove.todo-plus.overview",
+        "platforms": [
+          "macos"
+        ]
       },
       {
         "key": "alt+shift+p",
-        "command": "page:ashcove.todo-plus.overview"
+        "command": "page:ashcove.todo-plus.overview",
+        "platforms": [
+          "linux",
+          "windows"
+        ]
       }
     ],
     "menus": [

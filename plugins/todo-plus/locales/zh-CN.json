@@ -1,6 +1,6 @@
 {
   "plugin.name": "Todo++",
-  "plugin.description": "纯文本 .todo 任务管理插件：支持 Alt+S 开始计时、一键归档、优先级排序、Doing/Critical/Files/Code 四栏侧边栏与跨项目总览页。",
+  "plugin.description": "纯文本 .todo 任务管理插件：支持任务计时、一键归档、优先级排序、Doing/Critical/Files/Code 四栏侧边栏与跨项目总览页。",
   "page.sidebar.title": "Todo++",
   "page.overview.title": "Todo++ 跨项目总览",
   "setting.file.name.title": "默认待办文件名",

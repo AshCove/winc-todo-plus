@@ -1,6 +1,6 @@
 [package]
 name = "winc-todo-plus"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Todo+ / Todo++ plain-text task manager plugin for Winc"
 license = "MIT"

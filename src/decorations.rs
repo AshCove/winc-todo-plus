@@ -106,22 +106,39 @@ pub fn build_decorations(
                             "Click to change task state"
                         }),
                     );
+                    let (done_key, start_key, cancel_key) = if cfg!(target_os = "macos") {
+                        ("⌃⌥D", "⌃⌥S", "⌃⌥C")
+                    } else {
+                        ("Alt+D", "Alt+S", "Alt+C")
+                    };
                     note.insert(
                         "menu".into(),
                         json!([
                             {
                                 "id": "toggle-done",
-                                "title": if zh { "标记完成 / 重新打开 (Alt+D)" } else { "Toggle Done (Alt+D)" },
+                                "title": if zh {
+                                    format!("标记完成 / 重新打开 ({done_key})")
+                                } else {
+                                    format!("Toggle Done ({done_key})")
+                                },
                                 "icon": "winc:check"
                             },
                             {
                                 "id": "toggle-start",
-                                "title": if zh { "开始 / 停止计时 (Alt+S)" } else { "Toggle Start (Alt+S)" },
+                                "title": if zh {
+                                    format!("开始 / 停止计时 ({start_key})")
+                                } else {
+                                    format!("Toggle Start ({start_key})")
+                                },
                                 "icon": "winc:run"
                             },
                             {
                                 "id": "toggle-cancelled",
-                                "title": if zh { "标记取消 (Alt+C)" } else { "Toggle Cancelled (Alt+C)" },
+                                "title": if zh {
+                                    format!("标记取消 ({cancel_key})")
+                                } else {
+                                    format!("Toggle Cancelled ({cancel_key})")
+                                },
                                 "icon": "winc:stop"
                             }
                         ]),

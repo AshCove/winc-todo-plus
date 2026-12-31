@@ -1,6 +1,6 @@
 {
   "plugin.name": "Todo++",
-  "plugin.description": "Plain-text .todo task manager with Alt+S timekeeping, Archive, priority sorting, Doing/Critical/Files/Code sidebar, and multi-project overview.",
+  "plugin.description": "Plain-text .todo task manager with timekeeping, Archive, priority sorting, Doing/Critical/Files/Code sidebar, and multi-project overview.",
   "page.sidebar.title": "Todo++",
   "page.overview.title": "Todo++ Projects Overview",
   "setting.file.name.title": "Default todo file name",

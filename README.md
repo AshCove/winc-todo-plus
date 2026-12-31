@@ -16,14 +16,15 @@ A native Rust **code plugin** for [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Wi
    - Ensure the **Plugins** module is enabled in Winc Settings.
    - Open **Settings → Plugins → Add Plugin → Load Development Plugin** and select `plugins/todo-plus/`.
    - Approve permissions (`process`, `file: workspace`, `edit`, `projects`).
-3. Open [sample.todo](sample.todo) or click **Todo: Open or Create TODO** in the status bar / sidebar (or press `Alt+Shift+T` inside a `.todo` file):
+3. Open [sample.todo](sample.todo) or click **Todo: Open or Create TODO** in the status bar / sidebar (all shortcuts can be customized in **Settings → Plugins → Todo++ → Shortcuts**):
    - `Cmd+Enter` / `Ctrl+Enter` / `Alt+Enter`: Toggle Box (`☐`) with smart indent inheritance
-   - `Alt+S`: Toggle Start (`@started(...)`)
-   - `Alt+D`: Toggle Done (`✔`, `@done(...)`, auto `@lasted(...)`)
-   - `Alt+C`: Toggle Cancelled (`✘`, `@cancelled(...)`)
-   - `Alt+Shift+S`: Sort tasks by priority
-   - `Alt+A`: Archive finished items under `Archive:`
-   - `Alt+Shift+P`: Open **Todo++ Projects Overview** tab
+   - `Ctrl+Option+S` (macOS) / `Alt+S` (Win/Linux): Toggle Start (`@started(...)`)
+   - `Ctrl+Option+D` (macOS) / `Alt+D` (Win/Linux): Toggle Done (`✔`, `@done(...)`, auto `@lasted(...)`)
+   - `Ctrl+Option+C` (macOS) / `Alt+C` (Win/Linux): Toggle Cancelled (`✘`, `@cancelled(...)`)
+   - `Ctrl+Option+A` (macOS) / `Alt+A` (Win/Linux): Archive finished items under `Archive:`
+   - `Ctrl+Option+Shift+S` (macOS) / `Alt+Shift+S` (Win/Linux): Sort tasks by priority
+   - `Ctrl+Option+T` (macOS) / `Alt+Shift+T` (Win/Linux): Open workspace `TODO` (in `.todo` files)
+   - `Ctrl+Option+P` (macOS) / `Alt+Shift+P` (Win/Linux): Open **Todo++ Projects Overview** tab
    - Type `@` for tag autocomplete (`@critical`, `@high`, `@today`, `@doing`, `@est(...)`)
    - Open the **Todo++** sidebar (`Doing`, `Critical`, `Files`, `Code`)
 
