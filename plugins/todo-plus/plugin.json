@@ -51,34 +51,34 @@
     },
     "binaries": {
       "macos-arm64": {
-        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.2/winc-todo-plus-macos-arm64.zip",
-        "sha256": "9ae663904fa05c0ed1c12ae4c5b789254bd9862389616703d71950b0caf2e11e",
-        "size": 422283
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.4.0-rc.1/winc-todo-plus-macos-arm64.zip",
+        "sha256": "2ec24dd5254cba111c9502ede278d909078524ba136b287af3c3ee097591957a",
+        "size": 444895
       },
       "macos-x64": {
-        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.2/winc-todo-plus-macos-x64.zip",
-        "sha256": "381c11d33602380b9a28f4cd841767c66c19d62667430260b8d63b159dba4581",
-        "size": 451265
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.4.0-rc.1/winc-todo-plus-macos-x64.zip",
+        "sha256": "5e0f99d1bb98f71888f379b2f6a1ac68326a32a31700af7a8018601668da2740",
+        "size": 472717
       },
       "linux-arm64": {
-        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.2/winc-todo-plus-linux-arm64.zip",
-        "sha256": "9db1e73b831c53e70d93ff3573cdf60078fb2c30951b609e4e174bdcba6bef9e",
-        "size": 432980
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.4.0-rc.1/winc-todo-plus-linux-arm64.zip",
+        "sha256": "f5e7558da5561b03512bfa2bba2b7cf591a228164ac6769e7bcaa8472756ff44",
+        "size": 453011
       },
       "linux-x64": {
-        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.2/winc-todo-plus-linux-x64.zip",
-        "sha256": "bd3b4d1988d75c9f4b67a675b38198b82cffe6a2cfcb40f449dd991a5eabd33d",
-        "size": 467617
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.4.0-rc.1/winc-todo-plus-linux-x64.zip",
+        "sha256": "db8def476027dba195dead901435e4f01c4c15143788f6b59ff4763991d884f4",
+        "size": 490359
       },
       "windows-arm64": {
-        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.2/winc-todo-plus-windows-arm64.zip",
-        "sha256": "05533c0ddc0ea1d2e1b32dc9edbf0bc7d5cb61a957df29a95d3962ec904c6bdb",
-        "size": 378304
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.4.0-rc.1/winc-todo-plus-windows-arm64.zip",
+        "sha256": "1a672ead88b7014391bfb51083ea755bd62954582ca6c3d24e73f60258b2f2f0",
+        "size": 401718
       },
       "windows-x64": {
-        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.3.2/winc-todo-plus-windows-x64.zip",
-        "sha256": "9e67123b7a61ac79b7b36a35fb9aa4353aa2b60e18558945caf858433e251584",
-        "size": 399236
+        "url": "https://github.com/AshCove/winc-todo-plus/releases/download/v0.4.0-rc.1/winc-todo-plus-windows-x64.zip",
+        "sha256": "32320f1569b1eaac08aff45b6a7d801b72dcd3f88b63f12ca9911a7fa7a4831d",
+        "size": 424848
       }
     }
   },
