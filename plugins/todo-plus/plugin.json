@@ -25,6 +25,7 @@
       "scope": "workspace"
     },
     "edit",
+    "commands",
     "projects"
   ],
   "main": {

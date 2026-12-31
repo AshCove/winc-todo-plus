@@ -1,6 +1,6 @@
 use chrono::{Local, NaiveDateTime};
 
-pub const TIMESTAMP_FORMAT: &str = "%y-%m-%d %H:%M";
+pub const TIMESTAMP_FORMAT: &str = "%y-%m-%d %H:%M:%S";
 
 pub fn now_local() -> NaiveDateTime {
     Local::now().naive_local()
@@ -13,10 +13,10 @@ pub fn format_timestamp(dt: NaiveDateTime) -> String {
 pub fn parse_timestamp(raw: &str) -> Option<NaiveDateTime> {
     let s = raw.trim();
     const FORMATS: &[&str] = &[
+        TIMESTAMP_FORMAT,
         "%y-%m-%d %H:%M",
-        "%Y-%m-%d %H:%M",
-        "%y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
     ];
     for fmt in FORMATS {
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
@@ -32,15 +32,11 @@ pub fn compute_lasted(started_raw: &str, ended: NaiveDateTime) -> Option<String>
     Some(format_duration_secs(secs))
 }
 
-/// Formats seconds into Todo+ compact duration strings like `1w2d3h4m`, `45m`, or `<1m`.
+/// Formats seconds into Todo+ compact duration strings like `1w2d3h4m`, `45m`, or `8s`.
 pub fn format_duration_secs(total_secs: i64) -> String {
     let secs = total_secs.max(0);
     if secs < 60 {
-        return if secs == 0 {
-            "<1m".to_owned()
-        } else {
-            format!("{secs}s")
-        };
+        return format!("{secs}s");
     }
 
     let weeks = secs / (7 * 86_400);
@@ -50,7 +46,6 @@ pub fn format_duration_secs(total_secs: i64) -> String {
     let hours = rem / 3_600;
     let rem = rem % 3_600;
     let mins = rem / 60;
-    let rem_secs = rem % 60;
 
     let mut out = String::new();
     if weeks > 0 {
@@ -64,9 +59,6 @@ pub fn format_duration_secs(total_secs: i64) -> String {
     }
     if mins > 0 {
         out.push_str(&format!("{mins}m"));
-    }
-    if out.is_empty() || (weeks == 0 && days == 0 && hours == 0 && mins == 0 && rem_secs > 0) {
-        out.push_str(&format!("{rem_secs}s"));
     }
     out
 }
@@ -134,7 +126,11 @@ mod tests {
     #[test]
     fn formats_and_parses_timestamps() {
         let dt = parse_timestamp("26-12-30 15:30").unwrap();
-        assert_eq!(format_timestamp(dt), "26-12-30 15:30");
+        assert_eq!(format_timestamp(dt), "26-12-30 15:30:00");
+        assert_eq!(parse_timestamp("2026-12-30 15:30"), Some(dt));
+        let precise = parse_timestamp("2026-12-30 15:30:48").unwrap();
+        assert_eq!(format_timestamp(precise), "26-12-30 15:30:48");
+        assert_eq!(parse_timestamp(&format_timestamp(precise)), Some(precise));
 
         let end = parse_timestamp("26-12-30 17:45").unwrap();
         assert_eq!(
@@ -154,7 +150,7 @@ mod tests {
 
     #[test]
     fn formats_durations() {
-        assert_eq!(format_duration_secs(0), "<1m");
+        assert_eq!(format_duration_secs(0), "0s");
         assert_eq!(format_duration_secs(42), "42s");
         assert_eq!(format_duration_secs(120), "2m");
         assert_eq!(format_duration_secs(9_000), "2h30m");

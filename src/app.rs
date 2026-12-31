@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::actions::{TodoAction, apply_action, archive_finished_with_report};
 use crate::config::Config;
@@ -22,7 +22,7 @@ use crate::projects::{
     update_project_bundles_file,
 };
 use crate::protocol::{Host, Incoming};
-use crate::time_util::{compute_lasted, format_timestamp, now_local};
+use crate::time_util::{format_timestamp, now_local, parse_timestamp};
 use crate::workspace::{
     DiskTodoFile, MAX_TODO_FILES, create_default_todo, default_todo_target, find_existing_todo,
     is_todo_file, load_todo_file, normalize_path, normalize_path_str, relative_display,
@@ -60,7 +60,7 @@ struct TrackedDoc {
     revision: u64,
     name: String,
     path: Option<String>,
-    remote: Option<String>,
+    remote: Option<Value>,
     text: String,
     parsed: ParsedDoc,
 }
@@ -70,16 +70,38 @@ struct TodoSource {
     key: String,
     display: String,
     path: Option<String>,
-    remote: Option<String>,
+    document: Option<u64>,
     is_active: bool,
     parsed: ParsedDoc,
 }
 
+impl TodoSource {
+    fn jump(&self, line: usize) -> Option<JumpAction> {
+        let column = self.parsed.task_column(line);
+        if let Some(document) = self.document {
+            return Some(JumpAction::Document {
+                document,
+                line,
+                column,
+            });
+        }
+        Some(JumpAction::OpenFile {
+            path: self.path.clone()?,
+            line,
+            column,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 enum JumpAction {
+    Document {
+        document: u64,
+        line: usize,
+        column: usize,
+    },
     OpenFile {
         path: String,
-        remote: Option<String>,
         line: usize,
         column: usize,
     },
@@ -87,6 +109,14 @@ enum JumpAction {
         path: String,
         remote: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JumpMarker {
+    document: u64,
+    revision: u64,
+    line: usize,
+    until: Instant,
 }
 
 pub struct App {
@@ -128,6 +158,9 @@ pub struct App {
     sidebar_targets: HashMap<String, JumpAction>,
     overview_targets: HashMap<String, JumpAction>,
     status_target: Option<JumpAction>,
+    pending_jump: Option<(u64, JumpMarker)>,
+    jump_marker: Option<JumpMarker>,
+    next_timer_refresh: Instant,
 }
 
 impl App {
@@ -185,6 +218,9 @@ impl App {
             sidebar_targets: HashMap::new(),
             overview_targets: HashMap::new(),
             status_target: None,
+            pending_jump: None,
+            jump_marker: None,
+            next_timer_refresh: Instant::now(),
         }
     }
 
@@ -251,6 +287,30 @@ impl App {
     }
 
     pub fn handle_response(&mut self, id: u64, result: Option<Value>, error: Option<Value>) {
+        if let Some((request, marker)) = self.pending_jump
+            && request == id
+        {
+            self.pending_jump = None;
+            if self
+                .open_docs
+                .get(&marker.document)
+                .is_some_and(|d| d.revision == marker.revision)
+            {
+                if result.as_ref().and_then(|v| v["applied"].as_bool()) == Some(true) {
+                    self.jump_marker = Some(JumpMarker {
+                        until: Instant::now() + Duration::from_millis(1500),
+                        ..marker
+                    });
+                    self.push_doc_decorations(marker.document);
+                } else {
+                    self.jump_warning(
+                        marker.line,
+                        error.as_ref().and_then(|e| e["code"].as_i64()) == Some(-32010),
+                    );
+                }
+            }
+            return;
+        }
         let Some((pending_id, target_path)) = self.pending_create_pick.take() else {
             return;
         };
@@ -295,7 +355,6 @@ impl App {
         if let Some(found) = find_existing_todo(&roots, &self.config, &existing) {
             self.execute_jump(&JumpAction::OpenFile {
                 path: found.to_string_lossy().into_owned(),
-                remote: None,
                 line: 1,
                 column: 1,
             });
@@ -307,7 +366,6 @@ impl App {
                 // Open immediately inside the fresh interaction window granted by winc/showPick.
                 self.execute_jump(&JumpAction::OpenFile {
                     path: target_str,
-                    remote: None,
                     line: 1,
                     column: 1,
                 });
@@ -348,23 +406,41 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
-        let has_doing = self
-            .unified_todo_sources()
-            .iter()
-            .any(|s| !s.parsed.doing_tasks().is_empty())
-            || self.projects_bundles.iter().any(|b| b.doing_count > 0);
-        if !has_doing {
+        if let Some(marker) = self.jump_marker
+            && Instant::now() >= marker.until
+        {
+            self.jump_marker = None;
+            self.push_doc_decorations(marker.document);
+        }
+        if let Some((_, pending)) = self.pending_jump
+            && Instant::now() >= pending.until
+        {
+            self.pending_jump = None;
+            self.jump_warning(pending.line, false);
+        }
+        if Instant::now() < self.next_timer_refresh {
             return;
         }
-        let doc_ids: Vec<u64> = self.open_docs.keys().copied().collect();
-        for id in doc_ids {
-            self.push_doc_decorations(id);
+        self.next_timer_refresh = Instant::now() + Duration::from_secs(30);
+        let has_timer = |doc: &ParsedDoc| {
+            doc.tasks()
+                .any(|t| t.is_doing() && t.started_raw().is_some())
+        };
+        let mut active = false;
+        for doc in self.open_docs.values().filter(|d| has_timer(&d.parsed)) {
+            self.push_doc_decorations(doc.id);
+            active = true;
         }
-        self.refresh_status_and_badge();
-        if self.sidebar_open {
-            self.render_sidebar();
+        if active || self.disk_todos.values().any(|f| has_timer(&f.parsed)) {
+            self.refresh_status_and_badge();
+            if self.sidebar_open && self.sidebar_tab == 0 {
+                self.render_sidebar();
+            }
         }
-        if self.overview_open {
+        if self.overview_open
+            && self.overview_tab == 1
+            && self.projects_bundles.iter().any(|b| b.doing_count > 0)
+        {
             self.render_overview();
         }
     }
@@ -965,10 +1041,7 @@ impl App {
             .and_then(Value::as_str)
             .unwrap_or("TODO")
             .to_owned();
-        let remote = params
-            .get("remote")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+        let remote = params.get("remote").filter(|v| !v.is_null()).cloned();
         let path = params.get("path").and_then(Value::as_str).map(|p| {
             if remote.is_none() {
                 normalize_path_str(p)
@@ -1014,6 +1087,8 @@ impl App {
         let Some(doc) = self.open_docs.get_mut(&id) else {
             return;
         };
+        self.pending_jump = self.pending_jump.filter(|(_, m)| m.document != id);
+        self.jump_marker = self.jump_marker.filter(|m| m.document != id);
         if let Some(rev) = params.get("revision").and_then(Value::as_u64) {
             doc.revision = rev;
         }
@@ -1040,6 +1115,8 @@ impl App {
             return;
         };
         let closed = self.open_docs.remove(&id);
+        self.pending_jump = self.pending_jump.filter(|(_, m)| m.document != id);
+        self.jump_marker = self.jump_marker.filter(|m| m.document != id);
         let closed_local_path = closed
             .as_ref()
             .filter(|d| d.remote.is_none())
@@ -1058,7 +1135,7 @@ impl App {
             }
         }
         if self.active_doc == Some(id) {
-            self.active_doc = self.open_docs.keys().next().copied();
+            self.active_doc = None;
         }
         self.refresh_status_and_badge();
         if self.sidebar_open {
@@ -1081,13 +1158,9 @@ impl App {
         };
 
         let doc_id = params.get("document").and_then(Value::as_u64);
-        let mut needs_refresh = false;
-        if let Some(id) = doc_id
-            && self.open_docs.contains_key(&id)
-        {
-            self.active_doc = Some(id);
-            needs_refresh = true;
-        }
+        let needs_refresh =
+            self.active_doc != doc_id || doc_id.is_some_and(|id| self.open_docs.contains_key(&id));
+        self.active_doc = doc_id;
         if self.sidebar_open
             && (needs_refresh || (self.sidebar_tab == 3 && self.embedded_active_only))
         {
@@ -1118,7 +1191,6 @@ impl App {
         if let Some(path) = find_existing_todo(&roots, &self.config, &existing) {
             self.execute_jump(&JumpAction::OpenFile {
                 path: path.to_string_lossy().into_owned(),
-                remote: None,
                 line: 1,
                 column: 1,
             });
@@ -1548,11 +1620,15 @@ impl App {
     fn on_page_change(&mut self, params: &Value) {
         let page = params.get("page").and_then(Value::as_str).unwrap_or("");
         let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+        let selected_tab = params
+            .get("selected")
+            .or_else(|| (params["property"] == "selected").then(|| &params["value"]))
+            .and_then(Value::as_u64);
 
         if page == SIDEBAR_PAGE_ID {
             match id {
                 "todo-tabs" => {
-                    if let Some(selected) = params.get("selected").and_then(Value::as_u64) {
+                    if let Some(selected) = selected_tab {
                         self.sidebar_tab = selected as usize;
                         self.maybe_flush_dirty_embedded();
                         self.render_sidebar();
@@ -1582,7 +1658,7 @@ impl App {
         } else if page == OVERVIEW_PAGE_ID {
             match id {
                 "ov-tabs" => {
-                    if let Some(selected) = params.get("selected").and_then(Value::as_u64) {
+                    if let Some(selected) = selected_tab {
                         self.overview_tab = selected as usize;
                         self.render_overview();
                     }
@@ -1638,6 +1714,20 @@ impl App {
     fn on_page_click(&mut self, params: &Value) {
         let page = params.get("page").and_then(Value::as_str).unwrap_or("");
         let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+
+        // Winc emits a click even for an already-selected row. Selection/expansion
+        // changes alone must not open the file a second time.
+        if let Some(item) = params.get("item").and_then(Value::as_str) {
+            let target = match page {
+                SIDEBAR_PAGE_ID if id.starts_with("todo-tree-") => self.sidebar_targets.get(item),
+                OVERVIEW_PAGE_ID if id.starts_with("ov-tree-") => self.overview_targets.get(item),
+                _ => None,
+            };
+            if let Some(target) = target.cloned() {
+                self.execute_jump(&target);
+            }
+            return;
+        }
 
         if page == SIDEBAR_PAGE_ID {
             match id {
@@ -1703,6 +1793,9 @@ impl App {
             &self.config,
             now_local(),
             self.is_zh(),
+            self.jump_marker
+                .filter(|m| m.document == doc_id && m.revision == doc.revision)
+                .map(|m| m.line),
         );
         self.host.notify("winc/setDecorations", payload);
     }
@@ -1735,7 +1828,7 @@ impl App {
                 key: format!("doc-{}", doc.id),
                 display,
                 path: doc.path.clone(),
-                remote: doc.remote.clone(),
+                document: Some(doc.id),
                 is_active: self.active_doc == Some(doc.id),
                 parsed: doc.parsed.clone(),
             });
@@ -1749,7 +1842,7 @@ impl App {
                 key: format!("disk-{idx}"),
                 display: file.display.clone(),
                 path: Some(file.path.clone()),
-                remote: None,
+                document: None,
                 is_active: false,
                 parsed: file.parsed.clone(),
             });
@@ -1777,6 +1870,14 @@ impl App {
         }
 
         let doing_count = doing_all.len();
+        // Only refresh every second while the displayed unit is seconds.
+        if doing_all.iter().any(|(_, task)| {
+            task.started_raw()
+                .and_then(parse_timestamp)
+                .is_some_and(|start| (0..60).contains(&(now - start).num_seconds()))
+        }) {
+            self.next_timer_refresh = Instant::now();
+        }
         self.host.notify(
             "winc/setBadge",
             json!({
@@ -1791,9 +1892,9 @@ impl App {
         );
 
         if let Some((src, first)) = doing_all.first() {
-            let elapsed = first
-                .started_raw()
-                .and_then(|s| compute_lasted(s, now))
+            let timing = first.elapsed(now);
+            let elapsed = timing
+                .display()
                 .map(|d| format!(" · {d}"))
                 .unwrap_or_default();
             let progress = if first.has_subtasks() {
@@ -1818,7 +1919,7 @@ impl App {
             } else {
                 format!("{} · {}", ctx.join(" / "), src.display)
             };
-            let sub_info = if first.has_subtasks() {
+            let mut sub_info = if first.has_subtasks() {
                 let stats = first.subtask_stats;
                 if zh {
                     format!(
@@ -1838,6 +1939,10 @@ impl App {
             } else {
                 String::new()
             };
+            if let Some(hint) = timing.subtask_hint(zh) {
+                sub_info.push('\n');
+                sub_info.push_str(&hint);
+            }
             let tooltip = if zh {
                 format!(
                     "进行中：{} ({loc}){sub_info}\n点击跳转到任务行",
@@ -1849,12 +1954,7 @@ impl App {
                     first.title
                 )
             };
-            self.status_target = src.path.clone().map(|path| JumpAction::OpenFile {
-                path,
-                remote: src.remote.clone(),
-                line: first.line + 1,
-                column: 1,
-            });
+            self.status_target = src.jump(first.line + 1);
             self.host.notify(
                 "winc/setStatus",
                 json!({
@@ -1901,14 +2001,7 @@ impl App {
                 }
             }
 
-            let make_src_jump = |line: usize| {
-                src.path.clone().map(|path| JumpAction::OpenFile {
-                    path,
-                    remote: src.remote.clone(),
-                    line,
-                    column: 1,
-                })
-            };
+            let make_src_jump = |line: usize| src.jump(line);
 
             let (src_doing_nodes, src_doing_count) = build_doing_tree_items(
                 &src.parsed,
@@ -1941,10 +2034,11 @@ impl App {
                     ));
                 }
                 let ctx = t.full_context_path();
+                let location = format!("{}:{}", src.display, t.line + 1);
                 if ctx.is_empty() {
-                    detail_parts.push(src.display.clone());
+                    detail_parts.push(location);
                 } else {
-                    detail_parts.push(format!("{} · {}", ctx.join(" / "), src.display));
+                    detail_parts.push(format!("{} · {location}", ctx.join(" / ")));
                 }
                 critical_items.push(json!({
                     "id": item_id,
@@ -1984,7 +2078,6 @@ impl App {
                         item_id.clone(),
                         JumpAction::OpenFile {
                             path: item.path.clone(),
-                            remote: None,
                             line: item.line,
                             column: item.column,
                         },
@@ -2011,7 +2104,6 @@ impl App {
                     file_id.clone(),
                     JumpAction::OpenFile {
                         path: file.path.clone(),
-                        remote: None,
                         line: file.items.first().map_or(1, |i| i.line),
                         column: 1,
                     },
@@ -2325,6 +2417,7 @@ impl App {
                         &bundle.project.path,
                         &file.path,
                         line,
+                        file.parsed.task_column(line),
                     ))
                 };
 
@@ -2390,7 +2483,13 @@ impl App {
                     let file_id = format!("ov-file-{p_idx}-{f_idx}");
                     new_targets.insert(
                         file_id.clone(),
-                        self.make_overview_jump(project_in_ws, &bundle.project.path, &file.path, 1),
+                        self.make_overview_jump(
+                            project_in_ws,
+                            &bundle.project.path,
+                            &file.path,
+                            1,
+                            1,
+                        ),
                     );
                     let open_in_file = file
                         .parsed
@@ -2653,13 +2752,13 @@ impl App {
         project_path: &str,
         file_path: &str,
         line: usize,
+        column: usize,
     ) -> JumpAction {
         if in_current_workspace {
             JumpAction::OpenFile {
                 path: file_path.to_owned(),
-                remote: None,
                 line,
-                column: 1,
+                column,
             }
         } else {
             JumpAction::OpenFolder {
@@ -2670,14 +2769,7 @@ impl App {
     }
 
     fn build_file_tree_node(&mut self, src: &TodoSource, query: &str) -> Option<Value> {
-        let make_jump = |line: usize| {
-            src.path.clone().map(|path| JumpAction::OpenFile {
-                path,
-                remote: src.remote.clone(),
-                line,
-                column: 1,
-            })
-        };
+        let make_jump = |line: usize| src.jump(line);
 
         let (root_children, _) = build_parsed_doc_tree_nodes(
             &src.parsed,
@@ -2702,8 +2794,15 @@ impl App {
             .filter(|t| !t.in_archive && t.state == TaskState::Open)
             .count();
         let file_id = format!("file-{}", src.key);
-        if let Some(jump) = make_jump(1) {
-            self.sidebar_targets.insert(file_id.clone(), jump);
+        if let Some(path) = &src.path {
+            self.sidebar_targets.insert(
+                file_id.clone(),
+                JumpAction::OpenFile {
+                    path: path.clone(),
+                    line: 1,
+                    column: 1,
+                },
+            );
         }
         Some(json!({
             "id": file_id,
@@ -2715,22 +2814,81 @@ impl App {
         }))
     }
 
-    fn execute_jump(&self, target: &JumpAction) {
+    fn jump_warning(&self, line: usize, denied: bool) {
+        let message = match (self.is_zh(), denied) {
+            (true, true) => {
+                format!("无法确认第 {line} 行的光标位置，请检查 Todo++ 的命令和工作区权限。")
+            }
+            (false, true) => format!(
+                "Could not confirm the cursor on line {line}. Check Todo++ command and workspace permissions."
+            ),
+            (true, false) => format!("无法确认第 {line} 行的光标位置，请在目标文件中重试。"),
+            (false, false) => format!(
+                "Could not confirm the cursor on line {line}. Retry with the target file active."
+            ),
+        };
+        self.host
+            .notify("winc/notify", json!({ "message": message }));
+    }
+
+    fn execute_jump(&mut self, target: &JumpAction) {
+        // Only the most recent click may show a marker or report a failure.
+        self.pending_jump = None;
+        if let Some(previous) = self.jump_marker.take() {
+            self.push_doc_decorations(previous.document);
+        }
         match target {
-            JumpAction::OpenFile {
-                path,
-                remote,
+            &JumpAction::Document {
+                document,
                 line,
                 column,
             } => {
-                let mut params = serde_json::Map::new();
-                params.insert("path".into(), json!(path));
-                if let Some(r) = remote {
-                    params.insert("remote".into(), json!(r));
+                let Some(doc) = self.open_docs.get(&document) else {
+                    return self.jump_warning(line, false);
+                };
+                // openFile activates the tab and gives the editor focus. Remote
+                // references are objects and must not be paired with a local path.
+                let mut open = json!({"view": "text", "line": line, "column": column});
+                if let Some(remote) = &doc.remote {
+                    open["remote"] = remote.clone();
+                } else if let Some(path) = &doc.path {
+                    open["path"] = json!(path);
+                } else if self.active_doc != Some(document) {
+                    return self.jump_warning(line, false);
                 }
-                params.insert("line".into(), json!(line));
-                params.insert("column".into(), json!(column));
-                self.host.notify("winc/openFile", Value::Object(params));
+                if doc.path.is_some() || doc.remote.is_some() {
+                    self.host.notify("winc/openFile", open);
+                }
+
+                // Position the caret against the live buffer, including unsaved
+                // edits. A collapsed selection cannot overwrite the task on typing.
+                let pos = json!({"line": line, "column": column});
+                let request = self.host.request_async(
+                    "winc/setSelection",
+                    json!({
+                        "document": document, "revision": doc.revision,
+                        "selections": [{"start": pos, "end": pos}]
+                    }),
+                );
+                self.pending_jump = request.map(|id| {
+                    (
+                        id,
+                        JumpMarker {
+                            document,
+                            revision: doc.revision,
+                            line,
+                            until: Instant::now() + RPC_TIMEOUT,
+                        },
+                    )
+                });
+            }
+            JumpAction::OpenFile { path, line, column } => {
+                self.host.notify(
+                    "winc/openFile",
+                    json!({
+                        "path": path, "line": line, "column": column, "view": "text"
+                    }),
+                );
             }
             JumpAction::OpenFolder { path, remote } => {
                 let mut params = serde_json::Map::new();
@@ -3116,16 +3274,16 @@ fn build_doing_tree_items(
     let mut items = Vec::new();
     let mut matched_doing = 0usize;
 
-    for t in parsed.doing_tasks() {
-        // Avoid duplicating a doing subtask at top level when an ancestor is already Doing;
-        // it will appear nested inside the doing ancestor's expandable subtask tree.
+    for t in parsed.tasks().filter(|t| t.in_doing_tree()) {
+        // Keep the path to a running subtask even after its parent loses @started.
         if parsed.has_doing_ancestor(t.line) {
             continue;
         }
         let root_self_matches = base_matches_query || matches_query(t, query);
         let (sub_nodes, nested_doing) = build_doing_subtasks(
             parsed,
-            t.line,
+            t,
+            t.is_doing(),
             id_prefix,
             tooltip_prefix,
             query,
@@ -3143,10 +3301,10 @@ fn build_doing_tree_items(
         if let Some(jump) = make_jump(t.line + 1) {
             targets.insert(item_id.clone(), jump);
         }
-        matched_doing += (usize::from(query.is_empty() || root_self_matches) + nested_doing).max(1);
+        matched_doing += (usize::from(t.is_doing() && root_self_matches) + nested_doing).max(1);
 
         let mut detail_parts = Vec::new();
-        if let Some(elapsed) = t.started_raw().and_then(|s| compute_lasted(s, now)) {
+        if let Some(elapsed) = t.elapsed(now).display() {
             detail_parts.push(elapsed);
         }
         if t.has_subtasks() {
@@ -3157,17 +3315,18 @@ fn build_doing_tree_items(
             ));
         }
         let ctx = t.full_context_path();
+        let location = format!("{display_context}:{}", t.line + 1);
         if ctx.is_empty() {
-            detail_parts.push(display_context.to_owned());
+            detail_parts.push(location);
         } else {
-            detail_parts.push(format!("{} · {display_context}", ctx.join(" / ")));
+            detail_parts.push(format!("{} · {location}", ctx.join(" / ")));
         }
 
         let mut obj = serde_json::Map::new();
         obj.insert("id".into(), json!(item_id));
         obj.insert("text".into(), json!(t.title));
         obj.insert("detail".into(), json!(detail_parts.join(" · ")));
-        obj.insert("icon".into(), json!("winc:run"));
+        obj.insert("icon".into(), json!(task_icon(t)));
         obj.insert(
             "tooltip".into(),
             json!(format!("{tooltip_prefix}:{}", t.line + 1)),
@@ -3188,7 +3347,8 @@ fn build_doing_tree_items(
 #[allow(clippy::too_many_arguments)]
 fn build_doing_subtasks(
     parsed: &ParsedDoc,
-    parent_line: usize,
+    parent: &TaskItem,
+    show_all_open: bool,
     id_prefix: &str,
     tooltip_prefix: &str,
     query: &str,
@@ -3201,11 +3361,19 @@ fn build_doing_subtasks(
     let mut out = Vec::new();
     let mut doing_count = 0usize;
 
-    for child in parsed.direct_subtasks(parent_line) {
+    if !parent.has_subtasks() {
+        return (out, doing_count);
+    }
+    for child in parsed.direct_subtasks(parent.line) {
+        // An implicit parent only supplies context for its active branches.
+        if !show_all_open && !child.is_doing() && !child.has_doing_descendant {
+            continue;
+        }
         let child_self_matches = task_self_matches_query(child, query);
         let (grand_children, nested_doing) = build_doing_subtasks(
             parsed,
-            child.line,
+            child,
+            show_all_open || child.is_doing(),
             id_prefix,
             tooltip_prefix,
             query,
@@ -3235,8 +3403,8 @@ fn build_doing_subtasks(
         doing_count += usize::from(child.is_doing()) + nested_doing;
 
         let mut detail_parts = Vec::new();
-        if child.is_doing()
-            && let Some(elapsed) = child.started_raw().and_then(|s| compute_lasted(s, now))
+        if child.in_doing_tree()
+            && let Some(elapsed) = child.elapsed(now).display()
         {
             detail_parts.push(elapsed);
         }
@@ -4157,7 +4325,7 @@ mod tests {
         assert!(
             sources
                 .iter()
-                .any(|s| s.remote.is_none() && s.parsed.critical_tasks().len() == 1)
+                .any(|s| s.document.is_none() && s.parsed.critical_tasks().len() == 1)
         );
 
         // Activate a REMOTE editor with the exact same path string as local_code + enable Active file only.
@@ -4334,6 +4502,249 @@ mod tests {
     }
 
     #[test]
+    fn parent_without_a_timer_shows_only_active_branches_and_never_adds_a_badge() {
+        let (mut app, out) = test_app();
+        app.sidebar_open = true;
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 7, "revision": 1, "name": "TODO", "path": "/virtual/TODO",
+                "text": "☐ 迁移\n    ☐ 设备\n        ☐ 绑定 @started(26-12-31 14:13)\n    ☐ 未开始"
+            }),
+        );
+        let frames = decode_frames(&out.lock().unwrap());
+        let badge = frames
+            .iter()
+            .find(|m| m["method"] == "winc/setBadge")
+            .unwrap();
+        assert_eq!(badge["params"]["badge"], 1);
+        let render = frames
+            .iter()
+            .find(|m| m["method"] == "winc/render")
+            .unwrap();
+        let tabs = render["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "todo-tabs")
+            .unwrap();
+        assert_eq!(tabs["titles"][0], "Doing (1)");
+        let root = &tabs["children"][0]["items"][0];
+        assert_eq!(root["text"], "迁移");
+        assert_eq!(root["items"].as_array().unwrap().len(), 1);
+        assert_eq!(root["items"][0]["items"][0]["text"], "绑定");
+        assert!(root["detail"].as_str().unwrap().contains(" · 0/3 · "));
+
+        out.lock().unwrap().clear();
+        app.handle_notification("winc/documentChanged", json!({
+            "document": 7, "revision": 2, "text": "☐ 迁移\n    ☐ 设备\n        ☐ 绑定\n    ☐ 未开始"
+        }));
+        assert!(!app.sidebar_targets.contains_key("doing-doc-7-1"));
+        assert!(app.status_target.is_none());
+        assert!(
+            decode_frames(&out.lock().unwrap())
+                .iter()
+                .any(|m| m["method"] == "winc/setBadge" && m["params"]["badge"].is_null())
+        );
+    }
+
+    #[test]
+    fn manual_doing_uses_merged_time_across_editor_sidebar_and_status() {
+        let (mut app, out) = test_app();
+        app.sidebar_open = true;
+        app.handle_notification("winc/documentOpened", json!({
+            "document": 8, "revision": 1, "name": "TODO", "path": "/virtual/TODO",
+            "text": "☐ 迁移 @doing\n    ✔ A @started(26-12-31 10:00) @done(26-12-31 10:30)\n    ✔ B @started(26-12-31 10:20) @done(26-12-31 11:00)"
+        }));
+        let frames = decode_frames(&out.lock().unwrap());
+        let params =
+            |method: &str| &frames.iter().find(|m| m["method"] == method).unwrap()["params"];
+        assert_eq!(params("winc/setStatus")["text"], "▶ 迁移 (2/2) · 1h");
+        let note = &params("winc/setDecorations")["items"][0];
+        assert_eq!(note["text"], "▶ 1h · 2/2 (100%)");
+        assert!(note["tooltip"].as_str().unwrap().contains("1h"));
+        let tabs = params("winc/render")["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "todo-tabs")
+            .unwrap();
+        assert!(
+            tabs["children"][0]["items"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("1h · ")
+        );
+    }
+
+    #[test]
+    fn tree_clicks_and_status_reveal_task_text_even_on_repeated_clicks() {
+        let (mut app, out) = test_app();
+        app.sidebar_open = true;
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 7, "revision": 1, "name": "TODO", "path": "/virtual/TODO",
+                "text": "☐ 父任务 @doing\r\n\t[ ]  @high 子任务\r\n    ☐ 高优 @critical"
+            }),
+        );
+        app.handle_notification(
+            "winc/change",
+            json!({
+                "page": "sidebar", "id": "todo-tabs", "property": "selected", "value": 2
+            }),
+        );
+        assert_eq!(app.sidebar_tab, 2);
+        out.lock().unwrap().clear();
+        for (property, value) in [
+            ("selected", json!("doing-doc-7-1")),
+            ("expanded", json!(true)),
+        ] {
+            app.handle_notification(
+                "winc/change",
+                json!({
+                    "page": "sidebar", "id": "todo-tree-doing", "property": property, "value": value
+                }),
+            );
+        }
+        assert!(out.lock().unwrap().is_empty());
+        for (tree, item, line, column) in [
+            ("doing", "doing-doc-7-1", 1, 3),
+            ("doing", "doing-doc-7-2", 2, 13),
+            ("doing", "doing-doc-7-2", 2, 13),
+            ("critical", "crit-doc-7-3", 3, 7),
+            ("files", "ftask-doc-7-2", 2, 13),
+        ] {
+            out.lock().unwrap().clear();
+            app.handle_notification(
+                "winc/click",
+                json!({
+                    "page": "sidebar", "id": format!("todo-tree-{tree}"), "item": item
+                }),
+            );
+            let frames = decode_frames(&out.lock().unwrap());
+            assert_eq!(frames.len(), 2, "{item}");
+            assert_eq!(frames[0]["method"], "winc/openFile");
+            assert_eq!(
+                frames[0]["params"],
+                json!({
+                    "path": normalize_path_str("/virtual/TODO"), "line": line, "column": column, "view": "text"
+                })
+            );
+            assert_eq!(frames[1]["method"], "winc/setSelection");
+            let position = json!({"line": line, "column": column});
+            assert_eq!(
+                frames[1]["params"],
+                json!({
+                    "document": 7, "revision": 1,
+                    "selections": [{"start": position, "end": position}]
+                })
+            );
+        }
+        out.lock().unwrap().clear();
+        app.handle_notification("winc/statusClicked", json!({"id": STATUS_ID}));
+        let frames = decode_frames(&out.lock().unwrap());
+        assert_eq!(frames[0]["params"]["column"], 3);
+        assert_eq!(frames[1]["method"], "winc/setSelection");
+    }
+
+    #[test]
+    fn only_the_latest_acknowledged_jump_marks_the_line_and_expires_without_a_timer() {
+        let (mut app, out) = test_app();
+        app.sidebar_open = true;
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 3, "revision": 42, "path": null, "remote": null,
+                "text": "☐ Parent @doing\n    ☐ Child"
+            }),
+        );
+        let click = |app: &mut App, line| {
+            out.lock().unwrap().clear();
+            app.handle_notification("winc/click",json!({
+                "page": "sidebar", "id": "todo-tree-doing", "item": format!("doing-doc-3-{line}")
+            }));
+            let messages = decode_frames(&out.lock().unwrap());
+            assert!(!messages.iter().any(|m| m["method"] == "winc/openFile"));
+            let req = messages.last().unwrap();
+            assert_eq!(req["method"], "winc/setSelection");
+            assert_eq!(req["params"]["revision"], 42);
+            out.lock().unwrap().clear();
+            req["id"].as_u64().unwrap()
+        };
+        let old = click(&mut app, 1);
+        let new = click(&mut app, 2);
+        app.handle_response(old, Some(json!({"applied":true})), None);
+        assert!(out.lock().unwrap().is_empty());
+        app.handle_response(new, Some(json!({"applied":true})), None);
+        let frame = &decode_frames(&out.lock().unwrap())[0];
+        assert_eq!(frame["method"], "winc/setDecorations");
+        let notes = &frame["params"]["items"];
+        assert!(!notes[0]["text"].as_str().unwrap().contains('◀'));
+        assert_eq!(notes[1]["text"], "◀");
+        assert_eq!(notes[1]["color"], "accent");
+        assert!(notes[1]["menu"].is_array());
+        out.lock().unwrap().clear();
+        app.next_timer_refresh = Instant::now() + Duration::from_secs(30);
+        app.jump_marker.as_mut().unwrap().until = Instant::now();
+        app.on_tick();
+        let restored = decode_frames(&out.lock().unwrap());
+        assert_eq!(restored[0]["method"], "winc/setDecorations");
+        assert!(!restored[0].to_string().contains('◀'));
+        let denied = click(&mut app, 2);
+        app.handle_response(denied, None, Some(json!({"code": -32010})));
+        let warning = &decode_frames(&out.lock().unwrap())[0];
+        assert_eq!(warning["method"], "winc/notify");
+        assert!(
+            warning["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("line 2")
+        );
+        assert!(app.jump_marker.is_none());
+        let stale = click(&mut app, 2);
+        app.handle_notification(
+            "winc/documentChanged",
+            json!({
+                "document":3,"revision":43,"text":"☐ Edited"
+            }),
+        );
+        out.lock().unwrap().clear();
+        app.handle_response(stale, Some(json!({"applied":true})), None);
+        assert!(out.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_tasks_keep_their_winc_file_reference_and_do_not_open_a_local_path() {
+        let (mut app, out) = test_app();
+        app.sidebar_open = true;
+        let remote = json!({"host": "dev", "path": "/project/TODO"});
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 9, "revision": 4, "path": null, "remote": remote,
+                "name":"TODO", "text":"☐ Parent @doing\n    ☐ Child"
+            }),
+        );
+        out.lock().unwrap().clear();
+        app.handle_notification(
+            "winc/click",
+            json!({
+                "page":"sidebar", "id":"todo-tree-doing", "item":"doing-doc-9-2"
+            }),
+        );
+        let messages = decode_frames(&out.lock().unwrap());
+        assert_eq!(
+            messages[0]["params"],
+            json!({
+                "view":"text","remote":remote,"line":2,"column":7
+            })
+        );
+        assert_eq!(messages[1]["params"]["document"], 9);
+        assert_eq!(messages[1]["params"]["revision"], 4);
+    }
+
+    #[test]
     fn nested_todos_render_multi_level_files_doing_subtasks_breadcrumbs_and_parent_decorations() {
         let (mut app, out) = test_app();
         app.sidebar_open = true;
@@ -4472,6 +4883,7 @@ mod tests {
     #[test]
     fn overview_renders_nested_task_tree_and_expandable_all_doing() {
         let (mut app, out) = test_app();
+        app.workspace_root = Some(PathBuf::from("/virtual/proj"));
         let cfg = Config::default();
         let text = "\
 ☐ 一级todo @started(26-12-31 10:46)
@@ -4534,6 +4946,14 @@ mod tests {
         assert_eq!(all_doing[0]["text"], json!("一级todo"));
         assert_eq!(all_doing[0]["items"].as_array().unwrap().len(), 2);
         assert_eq!(all_doing[0]["items"][1]["items"][0]["text"], json!("1.2.1"));
+        out.lock().unwrap().clear();
+        app.handle_notification("winc/click", json!({
+            "page": "overview", "id": "ov-tree-doing", "item": all_doing[0]["items"][1]["items"][0]["id"]
+        }));
+        let clicks = decode_frames(&out.lock().unwrap());
+        assert_eq!(clicks[0]["method"], "winc/openFile");
+        assert_eq!(clicks[0]["params"]["line"], 4);
+        assert_eq!(clicks[0]["params"]["column"], 11);
 
         // All Critical tab: breadcrumb includes 一级todo / 1.2
         let all_crit = children[2]["items"].as_array().unwrap();

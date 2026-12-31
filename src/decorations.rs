@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::parser::{LineKind, ParsedDoc, TaskState};
-use crate::time_util::{compute_lasted, format_duration_secs};
+use crate::time_util::format_duration_secs;
 
 /// Builds the `winc/setDecorations` payload for a parsed `.todo` document.
 pub fn build_decorations(
@@ -13,6 +13,7 @@ pub fn build_decorations(
     config: &Config,
     now: NaiveDateTime,
     zh: bool,
+    jump_line: Option<usize>,
 ) -> Value {
     let mut items = Vec::new();
 
@@ -62,6 +63,7 @@ pub fn build_decorations(
                 note.insert("line".into(), json!(line_1based));
 
                 let mut has_content = false;
+                let timing = task.elapsed(now);
                 let subtask_summary = if config.statistics_enabled && task.has_subtasks() {
                     let stats = task.subtask_stats;
                     let mut text = format!(
@@ -76,25 +78,28 @@ pub fn build_decorations(
                             format_duration_secs(stats.remaining_est_secs)
                         ));
                     }
+                    if !task.in_doing_tree()
+                        && timing.own.is_none()
+                        && let Some(total) = timing.display()
+                    {
+                        text.push_str(&format!(" · {total}"));
+                    }
                     Some(text)
                 } else {
                     None
                 };
 
-                if task.is_doing() {
-                    let elapsed = task
-                        .started_raw()
-                        .and_then(|s| compute_lasted(s, now))
-                        .map_or_else(
-                            || {
-                                if zh {
-                                    "进行中".to_owned()
-                                } else {
-                                    "doing".to_owned()
-                                }
-                            },
-                            |d| format!("▶ {d}"),
-                        );
+                if task.in_doing_tree() {
+                    let elapsed = timing.display().map_or_else(
+                        || {
+                            if zh {
+                                "进行中".to_owned()
+                            } else {
+                                "doing".to_owned()
+                            }
+                        },
+                        |d| format!("▶ {d}"),
+                    );
                     let text = match &subtask_summary {
                         Some(sub) => format!("{elapsed} · {sub}"),
                         None => elapsed,
@@ -139,7 +144,7 @@ pub fn build_decorations(
 
                 let subtask_tooltip = if task.has_subtasks() {
                     let stats = task.subtask_stats;
-                    Some(if zh {
+                    let mut tip = if zh {
                         format!(
                             "子任务：未完成 {} · 已完成 {} · 已取消 {}",
                             stats.open, stats.done, stats.cancelled
@@ -149,7 +154,12 @@ pub fn build_decorations(
                             "Subtasks: Open {} · Done {} · Cancelled {}",
                             stats.open, stats.done, stats.cancelled
                         )
-                    })
+                    };
+                    if let Some(hint) = timing.subtask_hint(zh) {
+                        tip.push('\n');
+                        tip.push_str(&hint);
+                    }
+                    Some(tip)
                 } else {
                     None
                 };
@@ -194,7 +204,7 @@ pub fn build_decorations(
                         json!({
                             "id": "toggle-start",
                             "title": if zh {
-                                format!("开始 / 停止计时 ({start_key})")
+                                format!("开始 / 取消开始 ({start_key})")
                             } else {
                                 format!("Toggle Start ({start_key})")
                             },
@@ -236,6 +246,13 @@ pub fn build_decorations(
                     note.insert("tooltip".into(), json!(sub_tip));
                 }
 
+                if jump_line == Some(line_1based) {
+                    let label = note.get("text").and_then(Value::as_str).unwrap_or("");
+                    let marked = format!("◀ {label}");
+                    note.insert("text".into(), json!(marked.trim_end()));
+                    note.insert("color".into(), json!("accent"));
+                    has_content = true;
+                }
                 if has_content {
                     items.push(Value::Object(note));
                 }

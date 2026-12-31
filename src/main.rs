@@ -23,8 +23,8 @@ fn run_selftest() -> Result<(), String> {
     use time_util::parse_timestamp;
 
     let cfg = Config::default();
-    let t1 = parse_timestamp("26-12-30 15:00").ok_or("timestamp parse failed")?;
-    let t2 = parse_timestamp("26-12-30 16:30").ok_or("timestamp parse failed")?;
+    let t1 = parse_timestamp("26-12-30 15:00:48").ok_or("timestamp parse failed")?;
+    let t2 = parse_timestamp("26-12-30 16:30:48").ok_or("timestamp parse failed")?;
 
     let src = "Release:\n  ☐ Low @low\n  ☐ Ship v0.3 @critical @est(1h30m)\n";
     let doc = ParsedDoc::parse(src, &cfg);
@@ -33,7 +33,7 @@ fn run_selftest() -> Result<(), String> {
     }
 
     let start_edits = apply_action(src, &[(3, 3)], TodoAction::ToggleStart, &cfg, t1);
-    if start_edits.len() != 1 || !start_edits[0].text.contains("@started(26-12-30 15:00)") {
+    if start_edits.len() != 1 || !start_edits[0].text.contains("@started(26-12-30 15:00:48)") {
         return Err("toggle-start selftest failed".to_owned());
     }
 
@@ -83,7 +83,7 @@ fn main() {
     let (tx, rx) = event_channel();
 
     let reader = host.spawn_reader(BufReader::new(io::stdin()), tx.clone());
-    let _ticker = host.spawn_ticker(Duration::from_secs(30), tx.clone());
+    let _ticker = host.spawn_ticker(Duration::from_secs(1), tx.clone());
 
     let mut app = App::with_event_tx(host.clone(), tx);
 

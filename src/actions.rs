@@ -910,30 +910,65 @@ mod tests {
     #[test]
     fn alt_s_starts_and_alt_d_computes_lasted() {
         let cfg = Config::default();
-        let t1 = parse_timestamp("26-12-30 15:00").unwrap();
-        let t2 = parse_timestamp("26-12-30 16:25").unwrap();
+        let t1 = parse_timestamp("26-12-30 15:00:48").unwrap();
+        let t2 = parse_timestamp("26-12-30 15:01:07").unwrap();
 
         let src = "Work:\n  ☐ Implement Alt+S @critical";
         let edits1 = apply_action(src, &[(2, 2)], TodoAction::ToggleStart, &cfg, t1);
         let started = apply_edits_in_memory(src, &edits1);
         assert_eq!(
             started,
-            "Work:\n  ☐ Implement Alt+S @critical @started(26-12-30 15:00)"
+            "Work:\n  ☐ Implement Alt+S @critical @started(26-12-30 15:00:48)"
         );
 
         let edits2 = apply_action(&started, &[(2, 2)], TodoAction::ToggleDone, &cfg, t2);
         let done = apply_edits_in_memory(&started, &edits2);
         assert_eq!(
             done,
-            "Work:\n  ✔ Implement Alt+S @critical @started(26-12-30 15:00) @done(26-12-30 16:25) @lasted(1h25m)"
+            "Work:\n  ✔ Implement Alt+S @critical @started(26-12-30 15:00:48) @done(26-12-30 15:01:07) @lasted(19s)"
         );
 
         let edits3 = apply_action(&done, &[(2, 2)], TodoAction::ToggleDone, &cfg, t2);
         let reopened = apply_edits_in_memory(&done, &edits3);
         assert_eq!(
             reopened,
-            "Work:\n  ☐ Implement Alt+S @critical @started(26-12-30 15:00)"
+            "Work:\n  ☐ Implement Alt+S @critical @started(26-12-30 15:00:48)"
         );
+    }
+
+    #[test]
+    fn toggle_start_only_changes_selected_task_and_never_accumulates_time() {
+        let cfg = Config::default();
+        let now = parse_timestamp("26-12-31 14:15:48").unwrap();
+        let src = "☐ 迁移 @doing @started(26-12-31 14:12)\n    ☐ 设备 @started(26-12-31 14:13)";
+        let cancelled = apply_action(src, &[(1, 1)], TodoAction::ToggleStart, &cfg, now);
+        assert_eq!(cancelled.len(), 1);
+        let idle = apply_edits_in_memory(src, &cancelled);
+        assert_eq!(idle, "☐ 迁移 @doing\n    ☐ 设备 @started(26-12-31 14:13)");
+
+        let restarted = apply_action(&idle, &[(1, 1)], TodoAction::ToggleStart, &cfg, now);
+        let running = apply_edits_in_memory(&idle, &restarted);
+        assert_eq!(
+            running,
+            "☐ 迁移 @doing @started(26-12-31 14:15:48)\n    ☐ 设备 @started(26-12-31 14:13)"
+        );
+        let reset = apply_action(&running, &[(1, 1)], TodoAction::ToggleStart, &cfg, now);
+        assert_eq!(apply_edits_in_memory(&running, &reset), idle);
+    }
+
+    #[test]
+    fn toggle_start_without_timekeeping_only_toggles_tag() {
+        let cfg = Config {
+            timekeeping_enabled: false,
+            ..Config::default()
+        };
+        let now = parse_timestamp("26-12-31 14:15:48").unwrap();
+        let src = "☐ 项目";
+        let start = apply_action(src, &[(1, 1)], TodoAction::ToggleStart, &cfg, now);
+        let running = apply_edits_in_memory(src, &start);
+        assert_eq!(running, "☐ 项目 @started");
+        let reset = apply_action(&running, &[(1, 1)], TodoAction::ToggleStart, &cfg, now);
+        assert_eq!(apply_edits_in_memory(&running, &reset), src);
     }
 
     #[test]
@@ -1071,12 +1106,12 @@ Archive:
         assert_eq!(
             done,
             "\
-✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)
-    ✔ 1.1 @done(26-12-31 11:00)
+✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00:00) @lasted(14m)
+    ✔ 1.1 @done(26-12-31 11:00:00)
     ✔ 1.2 @done(26-12-31 10:50)
     ✘ 1.3 @cancelled(26-12-31 10:51)
-    ✔ 1.4 @done(26-12-31 11:00)
-        ✔ 1.4.1 @started(26-12-31 10:55) @done(26-12-31 11:00) @lasted(5m)"
+    ✔ 1.4 @done(26-12-31 11:00:00)
+        ✔ 1.4.1 @started(26-12-31 10:55) @done(26-12-31 11:00:00) @lasted(5m)"
         );
 
         // Reopening a Done parent only reopens the parent line.
@@ -1089,7 +1124,7 @@ Archive:
         let single_edits = apply_action(src, &[(1, 1)], TodoAction::ToggleDone, &cfg, t);
         let single = apply_edits_in_memory(src, &single_edits);
         assert!(single.starts_with(
-            "✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)\n    ☐ 1.1"
+            "✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00:00) @lasted(14m)\n    ☐ 1.1"
         ));
 
         let subtree_edits = apply_action(src, &[(1, 1)], TodoAction::CompleteSubtree, &cfg, t);
@@ -1113,23 +1148,21 @@ Archive:
         assert_eq!(
             done,
             "\
-✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)
+✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00:00) @lasted(14m)
     ✔ 1.1 @done(26-12-31 10:48)
-    ✔ 1.2 @done(26-12-31 11:00)
+    ✔ 1.2 @done(26-12-31 11:00:00)
         ✔ 1.2.1 @done(26-12-31 10:50)
-        ✔ 1.2.2 @done(26-12-31 11:00)"
+        ✔ 1.2.2 @done(26-12-31 11:00:00)"
         );
 
         // Cancelling the final leaf when another sibling is Done also completes the parent chain.
         let cancel_edits = apply_action(src, &[(5, 5)], TodoAction::ToggleCancelled, &cfg, t);
         let cancel_done = apply_edits_in_memory(src, &cancel_edits);
-        assert!(
-            cancel_done.starts_with(
-                "✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)"
-            )
-        );
-        assert!(cancel_done.contains("    ✔ 1.2 @done(26-12-31 11:00)"));
-        assert!(cancel_done.contains("        ✘ 1.2.2 @cancelled(26-12-31 11:00)"));
+        assert!(cancel_done.starts_with(
+            "✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00:00) @lasted(14m)"
+        ));
+        assert!(cancel_done.contains("    ✔ 1.2 @done(26-12-31 11:00:00)"));
+        assert!(cancel_done.contains("        ✘ 1.2.2 @cancelled(26-12-31 11:00:00)"));
 
         // If ALL subtasks are cancelled (0 Done), parent must remain Open.
         let all_cancel_src = "☐ Parent\n    ✘ Child 1 @cancelled(26-12-31 10:50)\n    ☐ Child 2";
@@ -1147,7 +1180,7 @@ Archive:
         let mid_done_src = "☐ Grand\n    ✔ Mid @done(26-12-31 10:50)\n        ☐ Leaf";
         let mid_edits = apply_action(mid_done_src, &[(3, 3)], TodoAction::ToggleDone, &cfg, t);
         let mid_res = apply_edits_in_memory(mid_done_src, &mid_edits);
-        assert!(mid_res.starts_with("✔ Grand @done(26-12-31 11:00)\n"));
+        assert!(mid_res.starts_with("✔ Grand @done(26-12-31 11:00:00)\n"));
 
         // With auto_complete_parent = false, parent stays Open.
         cfg.auto_complete_parent = false;
@@ -1155,7 +1188,7 @@ Archive:
         let res_no_auto = apply_edits_in_memory(src, &no_auto);
         assert!(res_no_auto.starts_with("☐ 一级todo @started(26-12-31 10:46)\n"));
         assert!(res_no_auto.contains("    ☐ 1.2\n"));
-        assert!(res_no_auto.contains("        ✔ 1.2.2 @done(26-12-31 11:00)"));
+        assert!(res_no_auto.contains("        ✔ 1.2.2 @done(26-12-31 11:00:00)"));
     }
 
     #[test]

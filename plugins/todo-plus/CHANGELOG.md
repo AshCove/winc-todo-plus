@@ -2,6 +2,10 @@
 
 ## 0.4.0
 
+- Starting a task records local time to the second. Toggle Start again to clear it. Existing minute-only timestamps remain readable.
+- Parents without a start time show combined descendant time, counting overlaps once and excluding gaps. Parents with their own timer keep it and show the combined time in the tooltip. Doing keeps active branches visible even when the parent's start is cleared.
+- Fixed sidebar and current-workspace overview clicks so they jump to task text, including repeated clicks on the same row.
+- Sidebar and status bar jumps also position the caret in open documents with `winc/setSelection` (requires `commands`). Winc's confirmation triggers a brief arrow on the target task. Failed requests show the line number.
 - Multi-level task hierarchy trees: sidebar `Files` and Projects Overview `Projects` now render arbitrarily nested `Project:` sections and multi-level indented subtasks as true expandable trees (safely capped below Winc's depth limit).
 - Expandable subtasks in `Doing` / `All Doing`: active (`@started` / `@doing`) parent tasks expand directly to show unfinished descendant subtasks recursively, without duplicating already-nested doing subtasks at the top level.
 - Full parent breadcrumbs & subtask progress rollups:

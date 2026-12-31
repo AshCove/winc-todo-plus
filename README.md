@@ -15,7 +15,7 @@ A native Rust **code plugin** for [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Wi
 2. Load into Winc:
    - Ensure the **Plugins** module is enabled in Winc Settings.
    - Open **Settings → Plugins → Add Plugin → Load Development Plugin** and select `plugins/todo-plus/`.
-   - Approve permissions (`process`, `file: workspace`, `edit`, `projects`).
+   - Review permissions (`process`, `file: workspace`, `edit`, `commands`, `projects`). Todo++ uses `commands` only for `winc/setSelection` when you jump to a task.
 3. Open [sample.todo](sample.todo) or click **Todo: Open or Create TODO** in the status bar / sidebar (all shortcuts can be customized in **Settings → Plugins → Todo++ → Shortcuts**):
    - `Cmd+Enter` / `Ctrl+Enter` / `Alt+Enter`: Toggle Box (`☐`) with smart indent inheritance
    - `Ctrl+Option+S` (macOS) / `Alt+S` (Win/Linux): Toggle Start (`@started(...)`)

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
+use chrono::NaiveDateTime;
+
 use crate::config::Config;
-use crate::time_util::parse_duration_secs;
+use crate::time_util::{format_duration_secs, parse_duration_secs, parse_timestamp};
 
 pub const KNOWN_BOX_SYMBOLS: &[&str] = &[
     "☐", "□", "❑", "❍", "■", "⬜", "▪", "▫", "–", "—", "≡", "→", "›", "[ ]", "[]", "-",
@@ -63,10 +65,40 @@ pub struct TaskItem {
     pub title: String,
     pub tags: Vec<Tag>,
     pub in_archive: bool,
-    pub project_path: Vec<String>,
+    pub project_path: Box<[String]>,
     pub parent_line: Option<usize>,
     pub parent_tasks: Vec<String>,
     pub subtask_stats: SubtaskStats,
+    pub has_doing_descendant: bool,
+    // Sorted once when parsing. An open interval ends at the current render time.
+    subtask_times: Vec<TimeSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeSpan {
+    start: NaiveDateTime,
+    end: Option<NaiveDateTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskElapsed {
+    pub own: Option<i64>,
+    pub subtasks: Option<i64>,
+}
+
+impl TaskElapsed {
+    pub fn display(self) -> Option<String> {
+        self.own.or(self.subtasks).map(format_duration_secs)
+    }
+
+    pub fn subtask_hint(self, zh: bool) -> Option<String> {
+        let total = format_duration_secs(self.subtasks?);
+        Some(if zh {
+            format!("子任务去重耗时 {total}")
+        } else {
+            format!("Subtasks (overlaps counted once) {total}")
+        })
+    }
 }
 
 impl TaskItem {
@@ -93,6 +125,47 @@ impl TaskItem {
 
     pub fn started_raw(&self) -> Option<&str> {
         self.tag("started").and_then(|t| t.value.as_deref())
+    }
+
+    fn time_span(&self) -> Option<TimeSpan> {
+        let start = parse_timestamp(self.started_raw()?)?;
+        let end_tag = match self.state {
+            TaskState::Open => return Some(TimeSpan { start, end: None }),
+            TaskState::Done => "done",
+            TaskState::Cancelled => "cancelled",
+        };
+        let end = parse_timestamp(self.tag(end_tag)?.value.as_deref()?)?;
+        (end >= start).then_some(TimeSpan {
+            start,
+            end: Some(end),
+        })
+    }
+
+    pub fn elapsed(&self, now: NaiveDateTime) -> TaskElapsed {
+        let own = self
+            .time_span()
+            .map(|span| (span.end.unwrap_or(now) - span.start).num_seconds().max(0));
+        // Charge only the part of each interval not covered by an earlier one.
+        // Each descendant contributes its own timestamps, never its rollup or @lasted.
+        let mut covered_until = NaiveDateTime::MIN;
+        let mut total = 0;
+        for span in &self.subtask_times {
+            let end = span.end.unwrap_or(now);
+            let start = span.start.max(covered_until);
+            if end > start {
+                total += (end - start).num_seconds();
+                covered_until = end;
+            }
+        }
+        TaskElapsed {
+            own,
+            subtasks: (!self.subtask_times.is_empty()).then_some(total),
+        }
+    }
+
+    /// Context parents belong in the tree, but don't inflate the active task count.
+    pub fn in_doing_tree(&self) -> bool {
+        self.is_doing() || (self.state == TaskState::Open && self.has_doing_descendant)
     }
 
     pub fn is_doing(&self) -> bool {
@@ -250,7 +323,7 @@ impl ParsedDoc {
                     task_stack.pop();
                 }
 
-                let project_path: Vec<String> = project_stack
+                let project_path = project_stack
                     .iter()
                     .map(|(_, idx)| projects[*idx].name.clone())
                     .collect();
@@ -279,6 +352,8 @@ impl ParsedDoc {
                     parent_line,
                     parent_tasks,
                     subtask_stats: SubtaskStats::default(),
+                    has_doing_descendant: false,
+                    subtask_times: Vec::new(),
                 };
 
                 if !in_archive {
@@ -298,8 +373,18 @@ impl ParsedDoc {
                             TaskState::Cancelled => p.cancelled += 1,
                         }
                     }
+                    let span = if task_stack.is_empty() {
+                        None
+                    } else {
+                        task.time_span()
+                    };
+                    let doing = task.is_doing();
                     for &(_, ancestor_line) in &task_stack {
                         if let LineKind::Task(ancestor) = &mut parsed_lines[ancestor_line].kind {
+                            ancestor.has_doing_descendant |= doing;
+                            if let Some(span) = span {
+                                ancestor.subtask_times.push(span);
+                            }
                             match task.state {
                                 TaskState::Open => {
                                     ancestor.subtask_stats.open += 1;
@@ -382,6 +467,11 @@ impl ParsedDoc {
             });
         }
 
+        for line in &mut parsed_lines {
+            if let LineKind::Task(t) = &mut line.kind {
+                t.subtask_times.sort_unstable_by_key(|span| span.start);
+            }
+        }
         Self {
             lines: parsed_lines,
             projects,
@@ -401,6 +491,30 @@ impl ParsedDoc {
             LineKind::Task(t) => Some(t),
             _ => None,
         }
+    }
+
+    /// Winc uses one-based character columns. Tabs count as one character.
+    pub fn task_column(&self, line_1based: usize) -> usize {
+        let Some(line) = line_1based.checked_sub(1).and_then(|i| self.lines.get(i)) else {
+            return 1;
+        };
+        let LineKind::Task(task) = &line.kind else {
+            return 1;
+        };
+        let prefix = task.indent_str.len() + task.symbol.chars().count();
+        let mut skip_to = prefix;
+        let mut tags = task.tags.iter().peekable();
+        for (index, ch) in line.raw.chars().enumerate().skip(prefix) {
+            if index < skip_to || ch.is_whitespace() {
+                continue;
+            }
+            if let Some(tag) = tags.next_if(|tag| tag.start_char == index) {
+                skip_to = tag.end_char;
+            } else {
+                return index + 1;
+            }
+        }
+        line.raw.chars().count() + 1
     }
 
     /// Returns all direct child subtasks whose `parent_line == Some(parent_line)`.
@@ -429,12 +543,12 @@ impl ParsedDoc {
         result
     }
 
-    /// Returns true if any ancestor task of `line` is currently `Doing`.
+    /// Returns true if a parent already represents this branch in the Doing tree.
     pub fn has_doing_ancestor(&self, line: usize) -> bool {
         let mut cur = self.task_at(line).and_then(|t| t.parent_line);
         while let Some(parent_idx) = cur {
             if let Some(parent) = self.task_at(parent_idx) {
-                if parent.is_doing() {
+                if parent.in_doing_tree() {
                     return true;
                 }
                 cur = parent.parent_line;
@@ -727,6 +841,64 @@ fn strip_tags_from_title(after_sym: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_and_nested_tasks_count_overlapping_time_once() {
+        let doc = ParsedDoc::parse(
+            "☐ 云平台数据迁移 @doing
+    ☐ 设备迁移 @started(26-12-31 14:12)
+    ☐ 同名项目 @started(26-12-31 14:12)
+    ☐ 产线 @started(26-12-31 10:44)
+    ☐ 绑定设备 @started(26-12-31 14:13)
+    ☐ 创建人 @started(26-12-31 11:45)
+    ☐ 用户迁移 @started(26-12-31 14:13)
+    ☐ 公司迁移 @started(26-12-31 14:13)
+☐ #1 @started(26-12-31 14:14)
+    ☐ 大是大非 @started(26-12-31 14:15)
+        ☐ 都发的 @started(26-12-31 14:15)",
+            &Config::default(),
+        );
+        let now = parse_timestamp("26-12-31 14:20:00").unwrap();
+        let migration = doc.task_at(0).unwrap().elapsed(now);
+        assert_eq!(migration.own, None);
+        assert_eq!(migration.display().as_deref(), Some("3h36m"));
+        let later = parse_timestamp("26-12-31 14:30:00").unwrap();
+        let root = doc.task_at(8).unwrap().elapsed(later);
+        assert_eq!(root.display().as_deref(), Some("16m"));
+        assert_eq!(root.subtasks, Some(15 * 60));
+        assert_eq!(
+            doc.task_at(9).unwrap().elapsed(later).subtasks,
+            Some(15 * 60)
+        );
+    }
+
+    #[test]
+    fn subtask_time_excludes_gaps_and_incomplete_or_reversed_records() {
+        let doc = ParsedDoc::parse(
+            "☐ Parent
+  ☐ Branch
+    ☐ Live @started(26-12-31 14:00:05)
+    ✔ B @started(26-12-31 10:20) @done(26-12-31 11:00)
+  ✔ A @started(26-12-31 10:00) @done(26-12-31 10:30) @lasted(4h)
+  ✘ C @started(26-12-31 10:15) @cancelled(26-12-31 10:20)
+  ✔ D @started(26-12-31 08:00)
+  ✔ E @started(26-12-31 08:00) @done(26-12-31 07:00)
+  ☐ Manually active @doing
+  ☐ Missing @started(invalid)
+Archive:
+  ☐ Archived @started(26-12-30 08:00)",
+            &Config::default(),
+        );
+        let now = parse_timestamp("26-12-31 14:30:10").unwrap();
+        let parent = doc.task_at(0).unwrap();
+        assert!(!parent.is_doing());
+        assert!(parent.in_doing_tree());
+        assert_eq!(parent.elapsed(now).subtasks, Some(5405));
+        assert_eq!(doc.task_at(1).unwrap().elapsed(now).subtasks, Some(4205));
+        assert_eq!(doc.task_at(5).unwrap().elapsed(now).own, Some(300));
+        assert_eq!(doc.task_at(8).unwrap().elapsed(now).display(), None);
+        assert_eq!(doc.task_at(9).unwrap().elapsed(now).display(), None);
+    }
 
     #[test]
     fn parses_projects_tasks_tags_and_stats() {
