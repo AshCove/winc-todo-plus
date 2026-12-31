@@ -16,6 +16,8 @@ pub struct Config {
     pub projects_hide_empty: bool,
     pub projects_hide_done: bool,
     pub projects_open_new_window: bool,
+    pub cascade_done: bool,
+    pub auto_complete_parent: bool,
 }
 
 impl Default for Config {
@@ -40,11 +42,20 @@ impl Default for Config {
             projects_hide_empty: true,
             projects_hide_done: true,
             projects_open_new_window: true,
+            cascade_done: true,
+            auto_complete_parent: true,
         }
     }
 }
 
 impl Config {
+    pub fn tab_width(&self) -> usize {
+        if self.indentation == "    " || self.indentation == "\t" {
+            4
+        } else {
+            2
+        }
+    }
     pub fn update_from_settings(&mut self, settings: &Value) {
         let Some(map) = settings.as_object() else {
             return;
@@ -114,5 +125,37 @@ impl Config {
         if let Some(b) = map.get("projects.openInNewWindow").and_then(Value::as_bool) {
             self.projects_open_new_window = b;
         }
+        if let Some(b) = map.get("hierarchy.cascadeDone").and_then(Value::as_bool) {
+            self.cascade_done = b;
+        }
+        if let Some(b) = map
+            .get("hierarchy.autoCompleteParent")
+            .and_then(Value::as_bool)
+        {
+            self.auto_complete_parent = b;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hierarchy_settings_default_true_and_update_from_settings() {
+        let mut cfg = Config::default();
+        assert!(cfg.cascade_done);
+        assert!(cfg.auto_complete_parent);
+        assert_eq!(cfg.tab_width(), 2);
+
+        cfg.update_from_settings(&json!({
+            "indentation": "4 spaces",
+            "hierarchy.cascadeDone": false,
+            "hierarchy.autoCompleteParent": false
+        }));
+        assert!(!cfg.cascade_done);
+        assert!(!cfg.auto_complete_parent);
+        assert_eq!(cfg.tab_width(), 4);
     }
 }

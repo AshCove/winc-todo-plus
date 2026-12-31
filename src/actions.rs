@@ -1,11 +1,11 @@
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::Config;
 use crate::parser::{
-    LineKind, ParsedDoc, TaskItem, TaskState, indent_columns, parse_tags, split_indent,
-    split_lines_lossless,
+    LineKind, ParsedDoc, ParsedLine, TaskItem, TaskState, indent_columns_with_tab, parse_tags,
+    split_indent, split_lines_lossless,
 };
 use crate::time_util::{compute_lasted, format_timestamp};
 
@@ -63,6 +63,8 @@ pub enum TodoAction {
     ToggleStart,
     ToggleDone,
     ToggleCancelled,
+    CompleteSubtree,
+    AddSubtask,
     Archive,
     SortPriority,
 }
@@ -74,6 +76,8 @@ impl TodoAction {
             "toggle-start" => Some(Self::ToggleStart),
             "toggle-done" => Some(Self::ToggleDone),
             "toggle-cancelled" => Some(Self::ToggleCancelled),
+            "complete-subtree" => Some(Self::CompleteSubtree),
+            "add-subtask" => Some(Self::AddSubtask),
             "archive" => Some(Self::Archive),
             "sort-priority" => Some(Self::SortPriority),
             _ => None,
@@ -114,15 +118,28 @@ pub fn apply_action(
         }
     }
 
+    if action == TodoAction::AddSubtask {
+        return apply_add_subtask(text, &doc, &target_lines, config);
+    }
+    if matches!(
+        action,
+        TodoAction::ToggleDone | TodoAction::CompleteSubtree | TodoAction::ToggleCancelled
+    ) {
+        return apply_state_action(&doc, &target_lines, action, config, now);
+    }
+
     let mut edits = Vec::new();
     for line_idx in target_lines {
         let parsed = &doc.lines[line_idx];
         let updated = match action {
             TodoAction::ToggleBox => transform_toggle_box(&doc, line_idx, config),
             TodoAction::ToggleStart => transform_toggle_start(parsed, config, now),
-            TodoAction::ToggleDone => transform_toggle_done(parsed, config, now),
-            TodoAction::ToggleCancelled => transform_toggle_cancelled(parsed, config, now),
-            TodoAction::Archive | TodoAction::SortPriority => unreachable!(),
+            TodoAction::ToggleDone
+            | TodoAction::ToggleCancelled
+            | TodoAction::CompleteSubtree
+            | TodoAction::AddSubtask
+            | TodoAction::Archive
+            | TodoAction::SortPriority => unreachable!(),
         };
         if let Some(new_line) = updated
             && new_line != parsed.raw
@@ -134,12 +151,254 @@ pub fn apply_action(
     edits
 }
 
+fn apply_add_subtask(
+    text: &str,
+    doc: &ParsedDoc,
+    target_lines: &BTreeSet<usize>,
+    config: &Config,
+) -> Vec<TextEdit> {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let step = doc.detect_indent_step(&config.indentation);
+    let mut edits = Vec::new();
+
+    for &line_idx in target_lines {
+        let parsed = &doc.lines[line_idx];
+        match &parsed.kind {
+            LineKind::Task(task) if !task.in_archive => {
+                let child_indent = doc
+                    .direct_subtasks(line_idx)
+                    .first()
+                    .map(|child| child.indent_str.clone())
+                    .unwrap_or_else(|| format!("{}{step}", task.indent_str));
+                let end_col = parsed.raw.chars().count() + 1;
+                edits.push(TextEdit {
+                    start_line: line_idx + 1,
+                    start_col: end_col,
+                    end_line: line_idx + 1,
+                    end_col,
+                    text: format!("{eol}{child_indent}{} ", config.box_symbol),
+                });
+            }
+            LineKind::Project {
+                in_archive: false, ..
+            }
+            | LineKind::Text {
+                in_archive: false, ..
+            } => {
+                let (base_indent, _) = split_indent(&parsed.raw);
+                let child_indent = format!("{base_indent}{step}");
+                let end_col = parsed.raw.chars().count() + 1;
+                edits.push(TextEdit {
+                    start_line: line_idx + 1,
+                    start_col: end_col,
+                    end_line: line_idx + 1,
+                    end_col,
+                    text: format!("{eol}{child_indent}{} ", config.box_symbol),
+                });
+            }
+            LineKind::Empty => {
+                let indent = infer_indent_for_empty_line(doc, line_idx, config);
+                let new_line = format!("{indent}{} ", config.box_symbol);
+                if new_line != parsed.raw {
+                    edits.push(TextEdit::replace_line(line_idx, &parsed.raw, new_line));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    edits
+}
+
+fn apply_state_action(
+    doc: &ParsedDoc,
+    target_lines: &BTreeSet<usize>,
+    action: TodoAction,
+    config: &Config,
+    now: NaiveDateTime,
+) -> Vec<TextEdit> {
+    let mut states: Vec<Option<TaskState>> = doc
+        .lines
+        .iter()
+        .map(|line| match &line.kind {
+            LineKind::Task(t) => Some(t.state),
+            _ => None,
+        })
+        .collect();
+    let mut pending_edits: BTreeMap<usize, String> = BTreeMap::new();
+    let mut cascade_roots: Vec<usize> = Vec::new();
+    let mut ancestor_candidates: BTreeSet<usize> = BTreeSet::new();
+    let mut explicitly_reopened: BTreeSet<usize> = BTreeSet::new();
+
+    // Pass 1: apply direct state transitions on selected lines.
+    for &line_idx in target_lines {
+        let parsed = &doc.lines[line_idx];
+        match action {
+            TodoAction::ToggleDone => {
+                if let Some(new_line) = transform_toggle_done(parsed, config, now) {
+                    if new_line != parsed.raw {
+                        pending_edits.insert(line_idx, new_line);
+                    }
+                    if let LineKind::Task(task) = &parsed.kind {
+                        if task.state == TaskState::Done {
+                            states[line_idx] = Some(TaskState::Open);
+                            explicitly_reopened.insert(line_idx);
+                        } else {
+                            states[line_idx] = Some(TaskState::Done);
+                            if !task.in_archive {
+                                if let Some(parent) = task.parent_line {
+                                    ancestor_candidates.insert(parent);
+                                }
+                                if config.cascade_done {
+                                    cascade_roots.push(line_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TodoAction::CompleteSubtree => match &parsed.kind {
+                LineKind::Task(task) if !task.in_archive => {
+                    if task.state != TaskState::Done {
+                        if let Some(new_line) = mark_line_done(parsed, config, now)
+                            && new_line != parsed.raw
+                        {
+                            pending_edits.insert(line_idx, new_line);
+                        }
+                        states[line_idx] = Some(TaskState::Done);
+                        if let Some(parent) = task.parent_line {
+                            ancestor_candidates.insert(parent);
+                        }
+                    }
+                    cascade_roots.push(line_idx);
+                }
+                LineKind::Text {
+                    in_archive: false, ..
+                } => {
+                    if let Some(new_line) = mark_line_done(parsed, config, now)
+                        && new_line != parsed.raw
+                    {
+                        pending_edits.insert(line_idx, new_line);
+                    }
+                }
+                _ => {}
+            },
+            TodoAction::ToggleCancelled => {
+                if let Some(new_line) = transform_toggle_cancelled(parsed, config, now) {
+                    if new_line != parsed.raw {
+                        pending_edits.insert(line_idx, new_line);
+                    }
+                    if let LineKind::Task(task) = &parsed.kind {
+                        if task.state == TaskState::Cancelled {
+                            states[line_idx] = Some(TaskState::Open);
+                            explicitly_reopened.insert(line_idx);
+                        } else {
+                            states[line_idx] = Some(TaskState::Cancelled);
+                            if !task.in_archive
+                                && let Some(parent) = task.parent_line
+                            {
+                                ancestor_candidates.insert(parent);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Pass 2: cascade Done downward to unfinished descendants.
+    for root_line in cascade_roots {
+        let mut cascaded_any = false;
+        for desc_line in doc.descendant_task_lines(root_line) {
+            if action == TodoAction::ToggleDone && target_lines.contains(&desc_line) {
+                continue;
+            }
+            if states[desc_line] == Some(TaskState::Open) {
+                let parsed = &doc.lines[desc_line];
+                if let Some(new_line) = mark_line_done(parsed, config, now)
+                    && new_line != parsed.raw
+                {
+                    pending_edits.insert(desc_line, new_line);
+                }
+                states[desc_line] = Some(TaskState::Done);
+                cascaded_any = true;
+            }
+        }
+        if cascaded_any && let Some(parent) = doc.task_at(root_line).and_then(|t| t.parent_line) {
+            ancestor_candidates.insert(parent);
+        }
+    }
+
+    // Pass 3: auto-complete Open ancestors bottom-up when all descendants are finished
+    // and at least one descendant is Done.
+    if config.auto_complete_parent {
+        while let Some(ancestor_line) = ancestor_candidates.pop_last() {
+            let Some(ancestor) = doc.task_at(ancestor_line) else {
+                continue;
+            };
+            if ancestor.in_archive {
+                continue;
+            }
+            if states[ancestor_line] != Some(TaskState::Open) {
+                // Walk past already-finished intermediate parents so an open grandparent can complete.
+                if let Some(parent) = ancestor.parent_line {
+                    ancestor_candidates.insert(parent);
+                }
+                continue;
+            }
+            if explicitly_reopened.contains(&ancestor_line) {
+                continue;
+            }
+
+            let descendants = doc.descendant_task_lines(ancestor_line);
+            if descendants.is_empty() {
+                continue;
+            }
+            let mut open_desc = 0usize;
+            let mut done_desc = 0usize;
+            for desc_line in descendants {
+                match states[desc_line] {
+                    Some(TaskState::Open) => open_desc += 1,
+                    Some(TaskState::Done) => done_desc += 1,
+                    _ => {}
+                }
+            }
+            if open_desc == 0 && done_desc > 0 {
+                let parsed = &doc.lines[ancestor_line];
+                if let Some(new_line) = mark_line_done(parsed, config, now)
+                    && new_line != parsed.raw
+                {
+                    pending_edits.insert(ancestor_line, new_line);
+                }
+                states[ancestor_line] = Some(TaskState::Done);
+                if let Some(parent) = ancestor.parent_line {
+                    ancestor_candidates.insert(parent);
+                }
+            }
+        }
+    }
+
+    pending_edits
+        .into_iter()
+        .filter_map(|(line_idx, new_line)| {
+            let raw = &doc.lines[line_idx].raw;
+            if &new_line == raw {
+                None
+            } else {
+                Some(TextEdit::replace_line(line_idx, raw, new_line))
+            }
+        })
+        .collect()
+}
+
 /// Infers natural indentation for a new task on an empty line by looking at the nearest context above.
 fn infer_indent_for_empty_line(doc: &ParsedDoc, line_idx: usize, config: &Config) -> String {
     let (existing_indent, _) = split_indent(&doc.lines[line_idx].raw);
     if !existing_indent.is_empty() {
         return existing_indent.to_owned();
     }
+    let step = doc.detect_indent_step(&config.indentation);
 
     for prev in doc.lines[..line_idx].iter().rev() {
         match &prev.kind {
@@ -147,7 +406,7 @@ fn infer_indent_for_empty_line(doc: &ParsedDoc, line_idx: usize, config: &Config
             LineKind::Task(task) => return task.indent_str.clone(),
             LineKind::Project { .. } | LineKind::ArchiveHeader => {
                 let (proj_indent, _) = split_indent(&prev.raw);
-                return format!("{proj_indent}{}", config.indentation);
+                return format!("{proj_indent}{step}");
             }
             LineKind::Comment | LineKind::Text { .. } => {
                 let (text_indent, _) = split_indent(&prev.raw);
@@ -158,7 +417,7 @@ fn infer_indent_for_empty_line(doc: &ParsedDoc, line_idx: usize, config: &Config
         }
     }
 
-    config.indentation.clone()
+    step
 }
 
 fn transform_toggle_box(doc: &ParsedDoc, line_idx: usize, config: &Config) -> Option<String> {
@@ -230,36 +489,24 @@ fn transform_toggle_start(
     }
 }
 
-fn transform_toggle_done(
-    parsed: &crate::parser::ParsedLine,
-    config: &Config,
-    now: NaiveDateTime,
-) -> Option<String> {
+fn mark_line_done(parsed: &ParsedLine, config: &Config, now: NaiveDateTime) -> Option<String> {
     match &parsed.kind {
-        LineKind::Task(task) => {
+        LineKind::Task(task) if task.state != TaskState::Done => {
             let body = strip_prefix_symbol(&parsed.raw, task);
-            if task.state == TaskState::Done {
-                let cleaned = remove_tags(&body, &["done", "lasted"]);
-                Some(format!(
-                    "{}{} {}",
-                    task.indent_str, config.box_symbol, cleaned
-                ))
-            } else {
-                let started_raw = task.started_raw().map(ToOwned::to_owned);
-                let mut updated = remove_tags(&body, &["done", "cancelled", "lasted", "doing"]);
-                if config.timekeeping_enabled {
-                    updated = append_tag(&updated, &format!("@done({})", format_timestamp(now)));
-                    if let Some(started) = started_raw
-                        && let Some(lasted) = compute_lasted(&started, now)
-                    {
-                        updated = append_tag(&updated, &format!("@lasted({lasted})"));
-                    }
+            let started_raw = task.started_raw().map(ToOwned::to_owned);
+            let mut updated = remove_tags(&body, &["done", "cancelled", "lasted", "doing"]);
+            if config.timekeeping_enabled {
+                updated = append_tag(&updated, &format!("@done({})", format_timestamp(now)));
+                if let Some(started) = started_raw
+                    && let Some(lasted) = compute_lasted(&started, now)
+                {
+                    updated = append_tag(&updated, &format!("@lasted({lasted})"));
                 }
-                Some(format!(
-                    "{}{} {}",
-                    task.indent_str, config.done_symbol, updated
-                ))
             }
+            Some(format!(
+                "{}{} {}",
+                task.indent_str, config.done_symbol, updated
+            ))
         }
         LineKind::Text { .. } => {
             let (indent, rest) = split_indent(&parsed.raw);
@@ -270,6 +517,24 @@ fn transform_toggle_done(
             Some(format!("{indent}{} {}", config.done_symbol, updated))
         }
         _ => None,
+    }
+}
+
+fn transform_toggle_done(
+    parsed: &ParsedLine,
+    config: &Config,
+    now: NaiveDateTime,
+) -> Option<String> {
+    match &parsed.kind {
+        LineKind::Task(task) if task.state == TaskState::Done => {
+            let body = strip_prefix_symbol(&parsed.raw, task);
+            let cleaned = remove_tags(&body, &["done", "lasted"]);
+            Some(format!(
+                "{}{} {}",
+                task.indent_str, config.box_symbol, cleaned
+            ))
+        }
+        _ => mark_line_done(parsed, config, now),
     }
 }
 
@@ -337,59 +602,15 @@ fn task_priority_rank(task: &TaskItem) -> u8 {
     }
 }
 
-/// Stably sorts contiguous sibling task blocks within each project section by priority & status.
+/// Stably and recursively sorts contiguous sibling task blocks at every nesting depth
+/// by priority & status, while leaving `Archive:` untouched.
 fn sort_tasks_by_priority(text: &str, config: &Config) -> Vec<TextEdit> {
     let doc = ParsedDoc::parse(text, config);
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let tab_width = config.tab_width();
     let end_limit = doc.archive_line.unwrap_or(doc.lines.len());
 
-    let mut out_lines: Vec<String> = Vec::with_capacity(doc.lines.len());
-    let mut i = 0;
-
-    while i < end_limit {
-        if let LineKind::Task(first_task) = &doc.lines[i].kind {
-            let group_indent = first_task.indent_width;
-            let mut blocks: Vec<(u8, Vec<String>)> = Vec::new();
-
-            while i < end_limit {
-                let LineKind::Task(task) = &doc.lines[i].kind else {
-                    break;
-                };
-                if task.indent_width != group_indent {
-                    break;
-                }
-                let rank = task_priority_rank(task);
-                let mut block = vec![doc.lines[i].raw.clone()];
-                let mut j = i + 1;
-                while j < end_limit {
-                    match &doc.lines[j].kind {
-                        LineKind::Empty | LineKind::ArchiveHeader => break,
-                        _ => {
-                            let (child_indent_str, _) = split_indent(&doc.lines[j].raw);
-                            if indent_columns(child_indent_str) > group_indent {
-                                block.push(doc.lines[j].raw.clone());
-                                j += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                blocks.push((rank, block));
-                i = j;
-            }
-
-            blocks.sort_by_key(|(rank, _)| *rank);
-            for (_, block) in blocks {
-                out_lines.extend(block);
-            }
-            continue;
-        }
-
-        out_lines.push(doc.lines[i].raw.clone());
-        i += 1;
-    }
-
+    let mut out_lines = sort_task_slice(&doc.lines[..end_limit], tab_width);
     for line in &doc.lines[end_limit..] {
         out_lines.push(line.raw.clone());
     }
@@ -406,9 +627,64 @@ fn sort_tasks_by_priority(text: &str, config: &Config) -> Vec<TextEdit> {
     }
 }
 
+fn sort_task_slice(lines: &[ParsedLine], tab_width: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+
+    while i < lines.len() {
+        if let LineKind::Task(first_task) = &lines[i].kind {
+            let group_indent = first_task.indent_width;
+            let mut blocks: Vec<(u8, Vec<String>)> = Vec::new();
+
+            while i < lines.len() {
+                let LineKind::Task(task) = &lines[i].kind else {
+                    break;
+                };
+                if task.indent_width != group_indent {
+                    break;
+                }
+                let rank = task_priority_rank(task);
+                let mut j = i + 1;
+                while j < lines.len() {
+                    match &lines[j].kind {
+                        LineKind::Empty | LineKind::ArchiveHeader => break,
+                        _ => {
+                            let (child_indent_str, _) = split_indent(&lines[j].raw);
+                            if indent_columns_with_tab(child_indent_str, tab_width) > group_indent {
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut block = Vec::with_capacity(j - i);
+                block.push(lines[i].raw.clone());
+                if j > i + 1 {
+                    block.extend(sort_task_slice(&lines[i + 1..j], tab_width));
+                }
+                blocks.push((rank, block));
+                i = j;
+            }
+
+            blocks.sort_by_key(|(rank, _)| *rank);
+            for (_, block) in blocks {
+                out.extend(block);
+            }
+            continue;
+        }
+
+        out.push(lines[i].raw.clone());
+        i += 1;
+    }
+
+    out
+}
+
 pub fn archive_finished_with_report(text: &str, config: &Config) -> ArchiveOutcome {
     let doc = ParsedDoc::parse(text, config);
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let tab_width = config.tab_width();
 
     let mut skip = vec![false; doc.lines.len()];
     let mut archived_entries: Vec<String> = Vec::new();
@@ -429,7 +705,7 @@ pub fn archive_finished_with_report(text: &str, config: &Config) -> ArchiveOutco
                     LineKind::Empty | LineKind::ArchiveHeader => break,
                     _ => {
                         let (child_indent_str, _) = split_indent(&doc.lines[block_end].raw);
-                        if indent_columns(child_indent_str) > root_indent {
+                        if indent_columns_with_tab(child_indent_str, tab_width) > root_indent {
                             block_end += 1;
                         } else {
                             break;
@@ -450,7 +726,7 @@ pub fn archive_finished_with_report(text: &str, config: &Config) -> ArchiveOutco
                     }
                     kind => {
                         let (child_indent_str, _) = split_indent(&doc.lines[scan].raw);
-                        if indent_columns(child_indent_str) > root_indent {
+                        if indent_columns_with_tab(child_indent_str, tab_width) > root_indent {
                             if let LineKind::Task(child) = kind
                                 && child.state == TaskState::Open
                             {
@@ -482,7 +758,7 @@ pub fn archive_finished_with_report(text: &str, config: &Config) -> ArchiveOutco
 
             for (j, child_line) in doc.lines.iter().enumerate().take(block_end).skip(i + 1) {
                 let (child_indent_str, child_rest) = split_indent(&child_line.raw);
-                let child_indent = indent_columns(child_indent_str);
+                let child_indent = indent_columns_with_tab(child_indent_str, tab_width);
                 skip[j] = true;
                 let extra_spaces = child_indent.saturating_sub(root_indent);
                 archived_entries.push(format!(
@@ -771,6 +1047,152 @@ Sprint:
 
 Archive:
   ✔ Keep untouched @done(26-12-29 10:00)
+";
+        assert_eq!(sorted, expected);
+    }
+
+    #[test]
+    fn toggle_done_cascades_to_open_subtasks_by_default_and_respects_toggle() {
+        let mut cfg = Config::default();
+        assert!(cfg.cascade_done);
+        assert!(cfg.auto_complete_parent);
+        let t = parse_timestamp("26-12-31 11:00").unwrap();
+        let src = "\
+☐ 一级todo @started(26-12-31 10:46)
+    ☐ 1.1
+    ✔ 1.2 @done(26-12-31 10:50)
+    ✘ 1.3 @cancelled(26-12-31 10:51)
+    ☐ 1.4
+        ☐ 1.4.1 @started(26-12-31 10:55)";
+
+        // Default cascade_done = true: marks parent + all Open descendants Done, preserves already Done/Cancelled.
+        let edits = apply_action(src, &[(1, 1)], TodoAction::ToggleDone, &cfg, t);
+        let done = apply_edits_in_memory(src, &edits);
+        assert_eq!(
+            done,
+            "\
+✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)
+    ✔ 1.1 @done(26-12-31 11:00)
+    ✔ 1.2 @done(26-12-31 10:50)
+    ✘ 1.3 @cancelled(26-12-31 10:51)
+    ✔ 1.4 @done(26-12-31 11:00)
+        ✔ 1.4.1 @started(26-12-31 10:55) @done(26-12-31 11:00) @lasted(5m)"
+        );
+
+        // Reopening a Done parent only reopens the parent line.
+        let reopen_edits = apply_action(&done, &[(1, 1)], TodoAction::ToggleDone, &cfg, t);
+        let reopened = apply_edits_in_memory(&done, &reopen_edits);
+        assert!(reopened.starts_with("☐ 一级todo @started(26-12-31 10:46)\n    ✔ 1.1"));
+
+        // With cascade_done = false: ToggleDone only marks the parent line, while CompleteSubtree still cascades.
+        cfg.cascade_done = false;
+        let single_edits = apply_action(src, &[(1, 1)], TodoAction::ToggleDone, &cfg, t);
+        let single = apply_edits_in_memory(src, &single_edits);
+        assert!(single.starts_with(
+            "✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)\n    ☐ 1.1"
+        ));
+
+        let subtree_edits = apply_action(src, &[(1, 1)], TodoAction::CompleteSubtree, &cfg, t);
+        assert_eq!(apply_edits_in_memory(src, &subtree_edits), done);
+    }
+
+    #[test]
+    fn auto_complete_parent_bubbles_up_multi_level_and_skips_all_cancelled() {
+        let mut cfg = Config::default();
+        let t = parse_timestamp("26-12-31 11:00").unwrap();
+        let src = "\
+☐ 一级todo @started(26-12-31 10:46)
+    ✔ 1.1 @done(26-12-31 10:48)
+    ☐ 1.2
+        ✔ 1.2.1 @done(26-12-31 10:50)
+        ☐ 1.2.2";
+
+        // Completing the final leaf `1.2.2` auto-completes `1.2` AND `一级todo` with @lasted!
+        let edits = apply_action(src, &[(5, 5)], TodoAction::ToggleDone, &cfg, t);
+        let done = apply_edits_in_memory(src, &edits);
+        assert_eq!(
+            done,
+            "\
+✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)
+    ✔ 1.1 @done(26-12-31 10:48)
+    ✔ 1.2 @done(26-12-31 11:00)
+        ✔ 1.2.1 @done(26-12-31 10:50)
+        ✔ 1.2.2 @done(26-12-31 11:00)"
+        );
+
+        // Cancelling the final leaf when another sibling is Done also completes the parent chain.
+        let cancel_edits = apply_action(src, &[(5, 5)], TodoAction::ToggleCancelled, &cfg, t);
+        let cancel_done = apply_edits_in_memory(src, &cancel_edits);
+        assert!(
+            cancel_done.starts_with(
+                "✔ 一级todo @started(26-12-31 10:46) @done(26-12-31 11:00) @lasted(14m)"
+            )
+        );
+        assert!(cancel_done.contains("    ✔ 1.2 @done(26-12-31 11:00)"));
+        assert!(cancel_done.contains("        ✘ 1.2.2 @cancelled(26-12-31 11:00)"));
+
+        // If ALL subtasks are cancelled (0 Done), parent must remain Open.
+        let all_cancel_src = "☐ Parent\n    ✘ Child 1 @cancelled(26-12-31 10:50)\n    ☐ Child 2";
+        let ac_edits = apply_action(
+            all_cancel_src,
+            &[(3, 3)],
+            TodoAction::ToggleCancelled,
+            &cfg,
+            t,
+        );
+        let ac_res = apply_edits_in_memory(all_cancel_src, &ac_edits);
+        assert!(ac_res.starts_with("☐ Parent\n"));
+
+        // Walks through an already-Done intermediate parent to complete an Open grandparent.
+        let mid_done_src = "☐ Grand\n    ✔ Mid @done(26-12-31 10:50)\n        ☐ Leaf";
+        let mid_edits = apply_action(mid_done_src, &[(3, 3)], TodoAction::ToggleDone, &cfg, t);
+        let mid_res = apply_edits_in_memory(mid_done_src, &mid_edits);
+        assert!(mid_res.starts_with("✔ Grand @done(26-12-31 11:00)\n"));
+
+        // With auto_complete_parent = false, parent stays Open.
+        cfg.auto_complete_parent = false;
+        let no_auto = apply_action(src, &[(5, 5)], TodoAction::ToggleDone, &cfg, t);
+        let res_no_auto = apply_edits_in_memory(src, &no_auto);
+        assert!(res_no_auto.starts_with("☐ 一级todo @started(26-12-31 10:46)\n"));
+        assert!(res_no_auto.contains("    ☐ 1.2\n"));
+        assert!(res_no_auto.contains("        ✔ 1.2.2 @done(26-12-31 11:00)"));
+    }
+
+    #[test]
+    fn add_subtask_detects_four_space_indent_and_preserves_existing_child_indent() {
+        let cfg = Config::default(); // default is 2 spaces
+        let t = parse_timestamp("26-12-31 11:00").unwrap();
+        let src = "☐ 一级todo\n    ☐ 1.1\n    ☐ 1.2";
+
+        // On `1.2` (line 3), should detect 4-space step and insert 8-space child line.
+        let edits = apply_action(src, &[(3, 3)], TodoAction::AddSubtask, &cfg, t);
+        let updated = apply_edits_in_memory(src, &edits);
+        assert_eq!(updated, "☐ 一级todo\n    ☐ 1.1\n    ☐ 1.2\n        ☐ ");
+    }
+
+    #[test]
+    fn sort_priority_recursively_sorts_nested_subtasks() {
+        let cfg = Config::default();
+        let t = parse_timestamp("26-12-31 11:00").unwrap();
+        let src = "\
+☐ 2# @low
+    ✔ 2.0 @done(26-12-31 10:40)
+    ☐ 2.1 @low
+    ☐ 2.2 @critical
+        ☐ 2.2.1 @low
+        ☐ 2.2.2 @critical
+☐ 1# @started(26-12-31 10:46)
+";
+        let edits = apply_action(src, &[(1, 1)], TodoAction::SortPriority, &cfg, t);
+        let sorted = apply_edits_in_memory(src, &edits);
+        let expected = "\
+☐ 1# @started(26-12-31 10:46)
+☐ 2# @low
+    ☐ 2.2 @critical
+        ☐ 2.2.2 @critical
+        ☐ 2.2.1 @low
+    ☐ 2.1 @low
+    ✔ 2.0 @done(26-12-31 10:40)
 ";
         assert_eq!(sorted, expected);
     }

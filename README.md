@@ -22,7 +22,8 @@ A native Rust **code plugin** for [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Wi
    - `Ctrl+Option+D` (macOS) / `Alt+D` (Win/Linux): Toggle Done (`✔`, `@done(...)`, auto `@lasted(...)`)
    - `Ctrl+Option+C` (macOS) / `Alt+C` (Win/Linux): Toggle Cancelled (`✘`, `@cancelled(...)`)
    - `Ctrl+Option+A` (macOS) / `Alt+A` (Win/Linux): Archive finished items under `Archive:`
-   - `Ctrl+Option+Shift+S` (macOS) / `Alt+Shift+S` (Win/Linux): Sort tasks by priority
+   - `Ctrl+Option+Shift+S` (macOS) / `Alt+Shift+S` (Win/Linux): Sort tasks recursively by priority
+   - Gutter & context menu: **Complete with Subtasks** and **Add Subtask** (plus configurable `hierarchy.cascadeDone` and `hierarchy.autoCompleteParent` settings, both enabled by default)
    - `Ctrl+Option+T` (macOS) / `Alt+Shift+T` (Win/Linux): Open workspace `TODO` (in `.todo` files)
    - `Ctrl+Option+P` (macOS) / `Alt+Shift+P` (Win/Linux): Open **Todo++ Projects Overview** tab
    - Type `@` for tag autocomplete (`@critical`, `@high`, `@today`, `@doing`, `@est(...)`)

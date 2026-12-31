@@ -14,6 +14,11 @@ Plain-text `.todo` / `TODO` / `.taskpaper` task manager for [Winc](https://githu
   - `Ctrl + Option + Shift + S` (macOS) / `Alt + Shift + S` (Windows/Linux): Sort tasks by priority (`Doing` → `@critical` → `@high`/`@today` → normal → `@low` → done → cancelled)
   - `Ctrl + Option + T` (macOS) / `Alt + Shift + T` (Windows/Linux, in `.todo` files, or via status bar / sidebar / project menu): Open the workspace's `TODO` file (prompts for confirmation before creating one when none exists)
   - `Ctrl + Option + P` (macOS) / `Alt + Shift + P` (Windows/Linux): Open **Todo++ Projects Overview** tab
+- **Multi-Level Task Hierarchies**:
+  - True multi-level expandable trees in `Files` and `Projects Overview` for both nested `Project:` headers and nested subtasks.
+  - Active (`@started` / `@doing`) parent tasks expand in `Doing` / `All Doing` to display unfinished subtasks recursively, with full parent breadcrumbs (`Parent / Sub-parent`) on leaf items.
+  - Inline parent subtask progress rollups (`▶ 5m · 1/4 (25%)`) and status bar progress (`▶ Task (1/4) · 5m`).
+  - Configurable parent-child completion linkage (`hierarchy.cascadeDone` and `hierarchy.autoCompleteParent`, both enabled by default), plus **Complete with Subtasks** and **Add Subtask** in the gutter and editor context menus.
 - **4-Tab Todo++ Sidebar**: `Doing`, `Critical`, `Files` (full workspace auto-discovery), and `Code` (embedded `// TODO`, `// FIXME`, `// HACK`, `// BUG` scanner with active-file-only filter).
 - **Cross-Project Overview Tab**: Bird's-eye view across all your recent local Winc projects (`Projects`, `All Doing`, `All Critical`) with one-click jump or open-in-new-window.
 - **Inline Stats, Gutter Menu, Timer & Tag Completion**: Inline project completion & `@est(...)` stats, clickable gutter status menu, live status bar timer, and `@` tag autocomplete.

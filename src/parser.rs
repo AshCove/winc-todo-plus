@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::config::Config;
 use crate::time_util::parse_duration_secs;
 
@@ -24,6 +26,33 @@ pub struct Tag {
     pub end_char: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubtaskStats {
+    pub open: usize,
+    pub done: usize,
+    pub cancelled: usize,
+    pub remaining_est_secs: i64,
+}
+
+impl SubtaskStats {
+    pub fn total(&self) -> usize {
+        self.open + self.done + self.cancelled
+    }
+
+    pub fn finished(&self) -> usize {
+        self.done + self.cancelled
+    }
+
+    pub fn percentage(&self) -> u32 {
+        let total = self.total();
+        if total == 0 {
+            0
+        } else {
+            ((self.finished() * 100) as f64 / total as f64).round() as u32
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskItem {
     pub line: usize,
@@ -35,6 +64,9 @@ pub struct TaskItem {
     pub tags: Vec<Tag>,
     pub in_archive: bool,
     pub project_path: Vec<String>,
+    pub parent_line: Option<usize>,
+    pub parent_tasks: Vec<String>,
+    pub subtask_stats: SubtaskStats,
 }
 
 impl TaskItem {
@@ -44,6 +76,19 @@ impl TaskItem {
 
     pub fn has_tag(&self, name: &str) -> bool {
         self.tag(name).is_some()
+    }
+
+    pub fn has_subtasks(&self) -> bool {
+        self.subtask_stats.total() > 0
+    }
+
+    /// Returns combined breadcrumb path: `project_path` followed by `parent_tasks`.
+    pub fn full_context_path(&self) -> Vec<&str> {
+        self.project_path
+            .iter()
+            .chain(self.parent_tasks.iter())
+            .map(String::as_str)
+            .collect()
     }
 
     pub fn started_raw(&self) -> Option<&str> {
@@ -145,10 +190,13 @@ pub struct ParsedDoc {
 impl ParsedDoc {
     pub fn parse(text: &str, config: &Config) -> Self {
         let raw_lines: Vec<&str> = split_lines_lossless(text);
-        let mut parsed_lines = Vec::with_capacity(raw_lines.len());
+        let tab_width = config.tab_width();
+        let mut parsed_lines: Vec<ParsedLine> = Vec::with_capacity(raw_lines.len());
         let mut projects: Vec<ProjectStats> = Vec::new();
         // Stack of (indent_width, project_index_in_projects)
         let mut project_stack: Vec<(usize, usize)> = Vec::new();
+        // Stack of (indent_width, line_index_in_parsed_lines) for nested tasks
+        let mut task_stack: Vec<(usize, usize)> = Vec::new();
         let mut archive_line: Option<usize> = None;
 
         for (index, raw) in raw_lines.iter().enumerate() {
@@ -163,7 +211,7 @@ impl ParsedDoc {
             }
 
             let (indent_str, rest) = split_indent(raw);
-            let indent_width = indent_columns(indent_str);
+            let indent_width = indent_columns_with_tab(indent_str, tab_width);
 
             if rest.starts_with("//") {
                 parsed_lines.push(ParsedLine {
@@ -177,6 +225,7 @@ impl ParsedDoc {
             if is_archive_header(rest) && archive_line.is_none() {
                 archive_line = Some(index);
                 project_stack.clear();
+                task_stack.clear();
                 parsed_lines.push(ParsedLine {
                     index,
                     raw: (*raw).to_owned(),
@@ -194,10 +243,24 @@ impl ParsedDoc {
                 {
                     project_stack.pop();
                 }
+                while task_stack
+                    .last()
+                    .is_some_and(|(t_indent, _)| indent_width <= *t_indent)
+                {
+                    task_stack.pop();
+                }
 
                 let project_path: Vec<String> = project_stack
                     .iter()
                     .map(|(_, idx)| projects[*idx].name.clone())
+                    .collect();
+                let parent_line = task_stack.last().map(|&(_, line_idx)| line_idx);
+                let parent_tasks: Vec<String> = task_stack
+                    .iter()
+                    .filter_map(|&(_, line_idx)| match &parsed_lines[line_idx].kind {
+                        LineKind::Task(parent) => Some(parent.title.clone()),
+                        _ => None,
+                    })
                     .collect();
 
                 let tags = parse_tags(raw);
@@ -213,6 +276,9 @@ impl ParsedDoc {
                     tags,
                     in_archive,
                     project_path,
+                    parent_line,
+                    parent_tasks,
+                    subtask_stats: SubtaskStats::default(),
                 };
 
                 if !in_archive {
@@ -232,6 +298,18 @@ impl ParsedDoc {
                             TaskState::Cancelled => p.cancelled += 1,
                         }
                     }
+                    for &(_, ancestor_line) in &task_stack {
+                        if let LineKind::Task(ancestor) = &mut parsed_lines[ancestor_line].kind {
+                            match task.state {
+                                TaskState::Open => {
+                                    ancestor.subtask_stats.open += 1;
+                                    ancestor.subtask_stats.remaining_est_secs += est;
+                                }
+                                TaskState::Done => ancestor.subtask_stats.done += 1,
+                                TaskState::Cancelled => ancestor.subtask_stats.cancelled += 1,
+                            }
+                        }
+                    }
                 }
 
                 parsed_lines.push(ParsedLine {
@@ -239,10 +317,17 @@ impl ParsedDoc {
                     raw: (*raw).to_owned(),
                     kind: LineKind::Task(task),
                 });
+                task_stack.push((indent_width, index));
                 continue;
             }
 
             if let Some(name) = match_project_header(rest) {
+                while task_stack
+                    .last()
+                    .is_some_and(|(t_indent, _)| indent_width <= *t_indent)
+                {
+                    task_stack.pop();
+                }
                 if !in_archive {
                     while project_stack
                         .last()
@@ -280,6 +365,13 @@ impl ParsedDoc {
                 continue;
             }
 
+            while task_stack
+                .last()
+                .is_some_and(|(t_indent, _)| indent_width <= *t_indent)
+            {
+                task_stack.pop();
+            }
+
             parsed_lines.push(ParsedLine {
                 index,
                 raw: (*raw).to_owned(),
@@ -302,6 +394,119 @@ impl ParsedDoc {
             LineKind::Task(t) => Some(t),
             _ => None,
         })
+    }
+
+    pub fn task_at(&self, line: usize) -> Option<&TaskItem> {
+        match &self.lines.get(line)?.kind {
+            LineKind::Task(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Returns all direct child subtasks whose `parent_line == Some(parent_line)`.
+    pub fn direct_subtasks(&self, parent_line: usize) -> Vec<&TaskItem> {
+        self.tasks()
+            .filter(|t| !t.in_archive && t.parent_line == Some(parent_line))
+            .collect()
+    }
+
+    /// Returns all descendant task line indices under `parent_line` in document order.
+    pub fn descendant_task_lines(&self, parent_line: usize) -> Vec<usize> {
+        let mut result = Vec::new();
+        let mut ancestors = HashSet::new();
+        ancestors.insert(parent_line);
+        for task in self.tasks() {
+            if task.in_archive || task.line <= parent_line {
+                continue;
+            }
+            if let Some(p) = task.parent_line
+                && ancestors.contains(&p)
+            {
+                result.push(task.line);
+                ancestors.insert(task.line);
+            }
+        }
+        result
+    }
+
+    /// Returns true if any ancestor task of `line` is currently `Doing`.
+    pub fn has_doing_ancestor(&self, line: usize) -> bool {
+        let mut cur = self.task_at(line).and_then(|t| t.parent_line);
+        while let Some(parent_idx) = cur {
+            if let Some(parent) = self.task_at(parent_idx) {
+                if parent.is_doing() {
+                    return true;
+                }
+                cur = parent.parent_line;
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Detects the file's dominant indentation step from actual parent/child task or project pairs,
+    /// falling back to `fallback` (from user config) when none is observed yet.
+    pub fn detect_indent_step(&self, fallback: &str) -> String {
+        // 1. Prefer observed parent-task -> child-task indent delta.
+        for task in self.tasks() {
+            if task.in_archive {
+                continue;
+            }
+            if let Some(parent_idx) = task.parent_line
+                && let Some(parent) = self.task_at(parent_idx)
+                && let Some(delta) = task.indent_str.strip_prefix(&parent.indent_str)
+                && !delta.is_empty()
+            {
+                return delta.to_owned();
+            }
+        }
+        // 2. Fall back to observed project -> direct child (project or task) delta.
+        let mut project_indents: Vec<(usize, &str)> = Vec::new();
+        for line in &self.lines {
+            match &line.kind {
+                LineKind::ArchiveHeader => break,
+                LineKind::Project {
+                    indent_width,
+                    in_archive: false,
+                    ..
+                } => {
+                    let (indent_str, _) = split_indent(&line.raw);
+                    while project_indents
+                        .last()
+                        .is_some_and(|(w, _)| *w >= *indent_width)
+                    {
+                        project_indents.pop();
+                    }
+                    if let Some((_, parent_indent)) = project_indents.last()
+                        && let Some(delta) = indent_str.strip_prefix(parent_indent)
+                        && !delta.is_empty()
+                    {
+                        return delta.to_owned();
+                    }
+                    project_indents.push((*indent_width, indent_str));
+                }
+                LineKind::Task(task) if !task.in_archive => {
+                    while project_indents
+                        .last()
+                        .is_some_and(|(w, _)| *w >= task.indent_width)
+                    {
+                        project_indents.pop();
+                    }
+                    if let Some((_, parent_indent)) = project_indents.last()
+                        && let Some(delta) = task.indent_str.strip_prefix(parent_indent)
+                        && !delta.is_empty()
+                    {
+                        return delta.to_owned();
+                    }
+                    if !task.indent_str.is_empty() {
+                        return task.indent_str.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        fallback.to_owned()
     }
 
     pub fn doing_tasks(&self) -> Vec<&TaskItem> {
@@ -334,8 +539,11 @@ pub fn split_indent(line: &str) -> (&str, &str) {
     (&line[..idx], &line[idx..])
 }
 
-pub fn indent_columns(indent: &str) -> usize {
-    indent.chars().map(|c| if c == '\t' { 2 } else { 1 }).sum()
+pub fn indent_columns_with_tab(indent: &str, tab_width: usize) -> usize {
+    indent
+        .chars()
+        .map(|c| if c == '\t' { tab_width } else { 1 })
+        .sum()
 }
 
 fn is_archive_header(rest: &str) -> bool {
@@ -559,5 +767,45 @@ Archive:
         let slice1: String = chars[tags[1].start_char..tags[1].end_char].iter().collect();
         assert_eq!(slice0, "@critical");
         assert_eq!(slice1, "@started(26-12-30 15:30)");
+    }
+
+    #[test]
+    fn parses_nested_task_hierarchy_parent_paths_and_subtask_stats() {
+        let src = "\
+☐ 一级todo @started(26-12-31 10:46)
+    ☐ 1.1 @est(30m)
+    ☐ 1.2
+        ✔ 1.2.1 @done(26-12-31 10:50)
+        ☐ 1.2.2 @est(1h)
+☐ 2# @started(26-12-31 10:46)
+    ☐ 2.1
+";
+        let doc = ParsedDoc::parse(src, &Config::default());
+        let t0 = doc.task_at(0).unwrap();
+        assert_eq!(t0.parent_line, None);
+        assert!(t0.parent_tasks.is_empty());
+        assert_eq!(t0.subtask_stats.open, 3);
+        assert_eq!(t0.subtask_stats.done, 1);
+        assert_eq!(t0.subtask_stats.total(), 4);
+        assert_eq!(t0.subtask_stats.percentage(), 25);
+        assert_eq!(t0.subtask_stats.remaining_est_secs, 5_400);
+
+        let t2 = doc.task_at(2).unwrap();
+        assert_eq!(t2.parent_line, Some(0));
+        assert_eq!(t2.parent_tasks, vec!["一级todo"]);
+        assert_eq!(t2.subtask_stats.open, 1);
+        assert_eq!(t2.subtask_stats.done, 1);
+        assert_eq!(t2.subtask_stats.total(), 2);
+
+        let t4 = doc.task_at(4).unwrap();
+        assert_eq!(t4.parent_line, Some(2));
+        assert_eq!(t4.parent_tasks, vec!["一级todo", "1.2"]);
+        assert!(doc.has_doing_ancestor(4));
+        assert_eq!(doc.descendant_task_lines(0), vec![1, 2, 3, 4]);
+        assert_eq!(doc.detect_indent_step("  "), "    ");
+
+        let t5 = doc.task_at(5).unwrap();
+        assert_eq!(t5.parent_line, None);
+        assert_eq!(t5.subtask_stats.open, 1);
     }
 }

@@ -2,7 +2,11 @@
 
 Winc Todo++ MVP:
   ☐ Implement parser and timekeeping @critical @est(2h)
-  ☐ Test Alt+S to start and Alt+D to finish @started(26-12-30 15:30) @est(30m)
+  ☐ Test multi-level subtasks and parent rollup @started(26-12-30 15:30) @est(30m)
+    ✔ Design subtask tree parser @done(26-12-30 15:35)
+    ☐ Verify Doing view expansion
+      ☐ Test cascade done and auto-complete parent
+      ☐ Test recursive priority sort
   ☐ Add Doing and Critical sidebar views @high @today
   ✔ Scaffold plugin manifest and syntax @done(26-12-30 15:45) @lasted(20m)
 

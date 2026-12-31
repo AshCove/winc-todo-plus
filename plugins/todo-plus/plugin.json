@@ -5,7 +5,7 @@
   "id": "ashcove.todo-plus",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "winc": ">=0.4.0",
   "license": "MIT",
   "categories": [
@@ -171,6 +171,20 @@
         "key": "statistics.enabled",
         "title": "%setting.statistics.enabled.title%",
         "description": "%setting.statistics.enabled.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "hierarchy.cascadeDone",
+        "title": "%setting.hierarchy.cascadeDone.title%",
+        "description": "%setting.hierarchy.cascadeDone.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "hierarchy.autoCompleteParent",
+        "title": "%setting.hierarchy.autoCompleteParent.title%",
+        "description": "%setting.hierarchy.autoCompleteParent.description%",
         "type": "boolean",
         "default": true
       },
@@ -414,6 +428,32 @@
           "selection"
         ],
         "title": "%action.toggleDone%",
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
+      },
+      {
+        "command": "main:ashcove.todo-plus.complete-subtree",
+        "where": [
+          "editor",
+          "selection"
+        ],
+        "title": "%action.completeSubtree%",
+        "when": {
+          "languages": [
+            "todo"
+          ]
+        }
+      },
+      {
+        "command": "main:ashcove.todo-plus.add-subtask",
+        "where": [
+          "editor",
+          "selection"
+        ],
+        "title": "%action.addSubtask%",
         "when": {
           "languages": [
             "todo"

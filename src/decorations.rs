@@ -62,6 +62,24 @@ pub fn build_decorations(
                 note.insert("line".into(), json!(line_1based));
 
                 let mut has_content = false;
+                let subtask_summary = if config.statistics_enabled && task.has_subtasks() {
+                    let stats = task.subtask_stats;
+                    let mut text = format!(
+                        "{}/{} ({}%)",
+                        stats.finished(),
+                        stats.total(),
+                        stats.percentage()
+                    );
+                    if stats.remaining_est_secs > 0 {
+                        text.push_str(&format!(
+                            " · est {}",
+                            format_duration_secs(stats.remaining_est_secs)
+                        ));
+                    }
+                    Some(text)
+                } else {
+                    None
+                };
 
                 if task.is_doing() {
                     let elapsed = task
@@ -77,14 +95,64 @@ pub fn build_decorations(
                             },
                             |d| format!("▶ {d}"),
                         );
-                    note.insert("text".into(), json!(elapsed));
+                    let text = match &subtask_summary {
+                        Some(sub) => format!("{elapsed} · {sub}"),
+                        None => elapsed,
+                    };
+                    note.insert("text".into(), json!(text));
                     note.insert("color".into(), json!("warning"));
                     has_content = true;
                 } else if task.is_critical_unstarted() {
-                    note.insert("text".into(), json!(if zh { "高优" } else { "critical" }));
+                    let crit = if zh { "高优" } else { "critical" };
+                    let text = match &subtask_summary {
+                        Some(sub) => format!("{crit} · {sub}"),
+                        None => crit.to_owned(),
+                    };
+                    note.insert("text".into(), json!(text));
                     note.insert("color".into(), json!("deleted"));
                     has_content = true;
+                } else if let Some(sub) = &subtask_summary {
+                    let (text, color) = match task.state {
+                        TaskState::Open => {
+                            let color = if task.subtask_stats.open == 0 {
+                                "added"
+                            } else {
+                                "muted"
+                            };
+                            (sub.clone(), color)
+                        }
+                        TaskState::Done | TaskState::Cancelled if task.subtask_stats.open > 0 => {
+                            let text = if zh {
+                                format!("还有 {} 项未完成 · {sub}", task.subtask_stats.open)
+                            } else {
+                                format!("{} open subtask(s) · {sub}", task.subtask_stats.open)
+                            };
+                            (text, "warning")
+                        }
+                        TaskState::Done => (sub.clone(), "added"),
+                        TaskState::Cancelled => (sub.clone(), "muted"),
+                    };
+                    note.insert("text".into(), json!(text));
+                    note.insert("color".into(), json!(color));
+                    has_content = true;
                 }
+
+                let subtask_tooltip = if task.has_subtasks() {
+                    let stats = task.subtask_stats;
+                    Some(if zh {
+                        format!(
+                            "子任务：未完成 {} · 已完成 {} · 已取消 {}",
+                            stats.open, stats.done, stats.cancelled
+                        )
+                    } else {
+                        format!(
+                            "Subtasks: Open {} · Done {} · Cancelled {}",
+                            stats.open, stats.done, stats.cancelled
+                        )
+                    })
+                } else {
+                    None
+                };
 
                 if config.gutter_icons {
                     let (icon, gutter_color) = match task.state {
@@ -98,52 +166,74 @@ pub fn build_decorations(
                     if !note.contains_key("color") {
                         note.insert("color".into(), json!(gutter_color));
                     }
-                    note.insert(
-                        "tooltip".into(),
-                        json!(if zh {
-                            "点击切换任务状态"
-                        } else {
-                            "Click to change task state"
-                        }),
-                    );
+                    let click_hint = if zh {
+                        "点击切换任务状态"
+                    } else {
+                        "Click to change task state"
+                    };
+                    let tooltip = match &subtask_tooltip {
+                        Some(sub_tip) => format!("{sub_tip}\n{click_hint}"),
+                        None => click_hint.to_owned(),
+                    };
+                    note.insert("tooltip".into(), json!(tooltip));
                     let (done_key, start_key, cancel_key) = if cfg!(target_os = "macos") {
                         ("⌃⌥D", "⌃⌥S", "⌃⌥C")
                     } else {
                         ("Alt+D", "Alt+S", "Alt+C")
                     };
-                    note.insert(
-                        "menu".into(),
-                        json!([
-                            {
-                                "id": "toggle-done",
-                                "title": if zh {
-                                    format!("标记完成 / 重新打开 ({done_key})")
-                                } else {
-                                    format!("Toggle Done ({done_key})")
-                                },
-                                "icon": "winc:check"
+                    let mut menu = vec![
+                        json!({
+                            "id": "toggle-done",
+                            "title": if zh {
+                                format!("标记完成 / 重新打开 ({done_key})")
+                            } else {
+                                format!("Toggle Done ({done_key})")
                             },
-                            {
-                                "id": "toggle-start",
-                                "title": if zh {
-                                    format!("开始 / 停止计时 ({start_key})")
-                                } else {
-                                    format!("Toggle Start ({start_key})")
-                                },
-                                "icon": "winc:run"
+                            "icon": "winc:check"
+                        }),
+                        json!({
+                            "id": "toggle-start",
+                            "title": if zh {
+                                format!("开始 / 停止计时 ({start_key})")
+                            } else {
+                                format!("Toggle Start ({start_key})")
                             },
-                            {
-                                "id": "toggle-cancelled",
-                                "title": if zh {
-                                    format!("标记取消 ({cancel_key})")
-                                } else {
-                                    format!("Toggle Cancelled ({cancel_key})")
-                                },
-                                "icon": "winc:stop"
-                            }
-                        ]),
-                    );
+                            "icon": "winc:run"
+                        }),
+                        json!({
+                            "id": "toggle-cancelled",
+                            "title": if zh {
+                                format!("标记取消 ({cancel_key})")
+                            } else {
+                                format!("Toggle Cancelled ({cancel_key})")
+                            },
+                            "icon": "winc:stop"
+                        }),
+                    ];
+                    if task.has_subtasks()
+                        && (task.state == TaskState::Open || task.subtask_stats.open > 0)
+                    {
+                        menu.push(json!({
+                            "id": "complete-subtree",
+                            "title": if zh {
+                                "完成整棵任务树（含子任务）"
+                            } else {
+                                "Complete with Subtasks"
+                            },
+                            "icon": "winc:checklist"
+                        }));
+                    }
+                    menu.push(json!({
+                        "id": "add-subtask",
+                        "title": if zh { "添加子任务" } else { "Add Subtask" },
+                        "icon": "winc:add"
+                    }));
+                    note.insert("menu".into(), json!(menu));
                     has_content = true;
+                } else if let Some(sub_tip) = subtask_tooltip
+                    && has_content
+                {
+                    note.insert("tooltip".into(), json!(sub_tip));
                 }
 
                 if has_content {

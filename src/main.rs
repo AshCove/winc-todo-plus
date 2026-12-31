@@ -43,6 +43,12 @@ fn run_selftest() -> Result<(), String> {
         return Err("toggle-done selftest failed".to_owned());
     }
 
+    let nested = "☐ Parent\n    ☐ Child 1\n    ☐ Child 2\n";
+    let cascade_edits = apply_action(nested, &[(1, 1)], TodoAction::ToggleDone, &cfg, t2);
+    if cascade_edits.len() != 3 {
+        return Err("hierarchy cascade selftest failed".to_owned());
+    }
+
     let tags = vec!["TODO".to_owned(), "FIXME".to_owned()];
     let emb = extract_embedded_from_line("  // TODO: verify release binary", &tags)
         .ok_or("embedded scanner selftest failed")?;

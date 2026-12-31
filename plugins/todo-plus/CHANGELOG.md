@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+- Multi-level task hierarchy trees: sidebar `Files` and Projects Overview `Projects` now render arbitrarily nested `Project:` sections and multi-level indented subtasks as true expandable trees (safely capped below Winc's depth limit).
+- Expandable subtasks in `Doing` / `All Doing`: active (`@started` / `@doing`) parent tasks expand directly to show unfinished descendant subtasks recursively, without duplicating already-nested doing subtasks at the top level.
+- Full parent breadcrumbs & subtask progress rollups:
+  - Inline decorations on parent tasks show rolled-up subtask completion (`1/4 (25%)`, combined with elapsed time like `▶ 5m · 1/4 (25%)` when active, and a warning when a finished parent still has open subtasks).
+  - Status bar active timer includes parent subtask progress (`▶ Parent (1/4) · 5m`).
+  - `Doing` and `Critical` items display full parent paths (`Project / Parent / Sub-parent · File`).
+- Parent-child state linkage & new menu actions:
+  - Added `hierarchy.cascadeDone` setting (default `true`): marking a parent Done also completes all unfinished descendant subtasks in one atomic undoable edit.
+  - Added `hierarchy.autoCompleteParent` setting (default `true`): completing or cancelling the last open subtask automatically completes open ancestors up the chain (computing `@lasted` if started, and skipping all-cancelled subtrees).
+  - Added **Complete with Subtasks** (`complete-subtree`) and **Add Subtask** (`add-subtask`, auto-detecting the file's indentation step) in the gutter click menu and editor/selection context menu.
+- Recursive priority sorting: `Todo: Sort by Priority` now recursively sorts sibling task blocks at every nesting level while keeping `Archive:` untouched.
+
 ## 0.3.2
 
 - macOS keybindings: switched letter shortcuts on macOS from `Option+<key>` / `Option+Shift+<key>` to `Ctrl+Option+<key>` (`ctrl+alt+s`, `ctrl+alt+d`, `ctrl+alt+c`, `ctrl+alt+a`, `ctrl+alt+shift+s`, `ctrl+alt+t`, `ctrl+alt+p`) so international macOS keyboard layouts can freely type Option characters (such as `å`, `ą`, `ś`, `ć`). Windows and Linux keep `Alt+<key>` / `Alt+Shift+<key>`.

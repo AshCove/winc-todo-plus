@@ -33,6 +33,9 @@ const SIDEBAR_PAGE_ID: &str = "sidebar";
 const OVERVIEW_PAGE_ID: &str = "overview";
 const STATUS_ID: &str = "todo-timer";
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SIDEBAR_TREE_DEPTH: usize = 24;
+const MAX_OVERVIEW_TREE_DEPTH: usize = 20;
+const MAX_DOING_TREE_DEPTH: usize = 24;
 
 const WATCH_PATTERNS: &[&str] = &[
     "TODO",
@@ -1793,22 +1796,57 @@ impl App {
                 .and_then(|s| compute_lasted(s, now))
                 .map(|d| format!(" · {d}"))
                 .unwrap_or_default();
+            let progress = if first.has_subtasks() {
+                format!(
+                    " ({}/{})",
+                    first.subtask_stats.finished(),
+                    first.subtask_stats.total()
+                )
+            } else {
+                String::new()
+            };
             let title_short = truncate_chars(&first.title, 28);
             let extra = if doing_count > 1 {
                 format!(" (+{})", doing_count - 1)
             } else {
                 String::new()
             };
-            let status_text = format!("▶ {title_short}{elapsed}{extra}");
+            let status_text = format!("▶ {title_short}{progress}{elapsed}{extra}");
+            let ctx = first.full_context_path();
+            let loc = if ctx.is_empty() {
+                src.display.clone()
+            } else {
+                format!("{} · {}", ctx.join(" / "), src.display)
+            };
+            let sub_info = if first.has_subtasks() {
+                let stats = first.subtask_stats;
+                if zh {
+                    format!(
+                        "\n子任务进度：{}/{} ({}%)",
+                        stats.finished(),
+                        stats.total(),
+                        stats.percentage()
+                    )
+                } else {
+                    format!(
+                        "\nSubtasks: {}/{} ({}%)",
+                        stats.finished(),
+                        stats.total(),
+                        stats.percentage()
+                    )
+                }
+            } else {
+                String::new()
+            };
             let tooltip = if zh {
                 format!(
-                    "进行中：{} ({})\n点击跳转到任务行",
-                    first.title, src.display
+                    "进行中：{} ({loc}){sub_info}\n点击跳转到任务行",
+                    first.title
                 )
             } else {
                 format!(
-                    "Doing: {} ({})\nClick to jump to task",
-                    first.title, src.display
+                    "Doing: {} ({loc}){sub_info}\nClick to jump to task",
+                    first.title
                 )
             };
             self.status_target = src.path.clone().map(|path| JumpAction::OpenFile {
@@ -1849,6 +1887,7 @@ impl App {
         let mut total_open = 0usize;
         let mut total_finished = 0usize;
         let mut doing_items = Vec::new();
+        let mut doing_matched_count = 0usize;
         let mut critical_items = Vec::new();
         let mut files_items = Vec::new();
 
@@ -1862,70 +1901,55 @@ impl App {
                 }
             }
 
-            for t in src.parsed.doing_tasks() {
-                if !matches_query(t, &query) {
-                    continue;
-                }
-                let item_id = format!("doing-{}-{}", src.key, t.line + 1);
-                if let Some(path) = &src.path {
-                    self.sidebar_targets.insert(
-                        item_id.clone(),
-                        JumpAction::OpenFile {
-                            path: path.clone(),
-                            remote: src.remote.clone(),
-                            line: t.line + 1,
-                            column: 1,
-                        },
-                    );
-                }
-                let elapsed = t
-                    .started_raw()
-                    .and_then(|s| compute_lasted(s, now))
-                    .unwrap_or_default();
-                let context = if t.project_path.is_empty() {
-                    src.display.clone()
-                } else {
-                    format!("{} · {}", t.project_path.join("/"), src.display)
-                };
-                let detail = if elapsed.is_empty() {
-                    context
-                } else {
-                    format!("{elapsed} · {context}")
-                };
-                doing_items.push(json!({
-                    "id": item_id,
-                    "text": t.title,
-                    "detail": detail,
-                    "icon": "winc:run",
-                    "tooltip": format!("{}:{}", src.display, t.line + 1)
-                }));
-            }
+            let make_src_jump = |line: usize| {
+                src.path.clone().map(|path| JumpAction::OpenFile {
+                    path,
+                    remote: src.remote.clone(),
+                    line,
+                    column: 1,
+                })
+            };
+
+            let (src_doing_nodes, src_doing_count) = build_doing_tree_items(
+                &src.parsed,
+                &format!("doing-{}", src.key),
+                &src.display,
+                &src.display,
+                &query,
+                false,
+                now,
+                &mut self.sidebar_targets,
+                &make_src_jump,
+            );
+            doing_items.extend(src_doing_nodes);
+            doing_matched_count += src_doing_count;
 
             for t in src.parsed.critical_tasks() {
                 if !matches_query(t, &query) {
                     continue;
                 }
                 let item_id = format!("crit-{}-{}", src.key, t.line + 1);
-                if let Some(path) = &src.path {
-                    self.sidebar_targets.insert(
-                        item_id.clone(),
-                        JumpAction::OpenFile {
-                            path: path.clone(),
-                            remote: src.remote.clone(),
-                            line: t.line + 1,
-                            column: 1,
-                        },
-                    );
+                if let Some(jump) = make_src_jump(t.line + 1) {
+                    self.sidebar_targets.insert(item_id.clone(), jump);
                 }
-                let detail = if t.project_path.is_empty() {
-                    src.display.clone()
+                let mut detail_parts = Vec::new();
+                if t.has_subtasks() {
+                    detail_parts.push(format!(
+                        "{}/{}",
+                        t.subtask_stats.finished(),
+                        t.subtask_stats.total()
+                    ));
+                }
+                let ctx = t.full_context_path();
+                if ctx.is_empty() {
+                    detail_parts.push(src.display.clone());
                 } else {
-                    format!("{} · {}", t.project_path.join("/"), src.display)
-                };
+                    detail_parts.push(format!("{} · {}", ctx.join(" / "), src.display));
+                }
                 critical_items.push(json!({
                     "id": item_id,
                     "text": t.title,
-                    "detail": detail,
+                    "detail": detail_parts.join(" · "),
                     "icon": "winc:warning",
                     "tooltip": format!("{}:{}", src.display, t.line + 1)
                 }));
@@ -2182,14 +2206,14 @@ impl App {
 
         let titles = if zh {
             vec![
-                format!("进行中 ({})", doing_items.len()),
+                format!("进行中 ({doing_matched_count})"),
                 format!("高优 ({})", critical_items.len()),
                 format!("文件 ({})", sources.len()),
                 format!("代码 ({embedded_count_label})"),
             ]
         } else {
             vec![
-                format!("Doing ({})", doing_items.len()),
+                format!("Doing ({doing_matched_count})"),
                 format!("Critical ({})", critical_items.len()),
                 format!("Files ({})", sources.len()),
                 format!("Code ({embedded_count_label})"),
@@ -2282,120 +2306,109 @@ impl App {
         let mut total_finished = 0usize;
         let mut all_projects_tree = Vec::new();
         let mut all_doing_items = Vec::new();
+        let mut all_doing_count = 0usize;
         let mut all_critical_items = Vec::new();
 
         for (p_idx, bundle) in self.projects_bundles.iter().enumerate() {
             let project_in_ws = self.is_in_current_workspace(&bundle.project.path);
+            let project_matches_query =
+                !query.is_empty() && bundle.project.name.to_ascii_lowercase().contains(&query);
             let mut file_nodes = Vec::new();
             let mut project_visible_tasks = 0usize;
 
             for (f_idx, file) in bundle.files.iter().enumerate() {
-                let mut task_nodes = Vec::new();
-                for t in file.parsed.tasks() {
-                    if t.in_archive {
-                        continue;
-                    }
-                    if t.is_doing() && matches_overview_query(&bundle.project.name, t, &query) {
-                        let item_id = format!("ov-doing-{p_idx}-{f_idx}-{}", t.line + 1);
-                        new_targets.insert(
-                            item_id.clone(),
-                            self.make_overview_jump(
-                                project_in_ws,
-                                &bundle.project.path,
-                                &file.path,
-                                t.line + 1,
-                            ),
-                        );
-                        let elapsed = t
-                            .started_raw()
-                            .and_then(|s| compute_lasted(s, now))
-                            .unwrap_or_default();
-                        let detail = if elapsed.is_empty() {
-                            format!("{} · {}", bundle.project.name, file.display)
-                        } else {
-                            format!("{elapsed} · {} · {}", bundle.project.name, file.display)
-                        };
-                        all_doing_items.push(json!({
-                            "id": item_id,
-                            "text": t.title,
-                            "detail": detail,
-                            "icon": "winc:run",
-                            "tooltip": format!("{} → {}:{}", bundle.project.name, file.display, t.line + 1)
-                        }));
-                    }
+                let display_ctx = format!("{} · {}", bundle.project.name, file.display);
+                let tooltip_prefix = format!("{} → {}", bundle.project.name, file.display);
+                let make_ov_jump = |line: usize| {
+                    Some(self.make_overview_jump(
+                        project_in_ws,
+                        &bundle.project.path,
+                        &file.path,
+                        line,
+                    ))
+                };
 
-                    if t.is_critical_unstarted()
-                        && matches_overview_query(&bundle.project.name, t, &query)
-                    {
-                        let item_id = format!("ov-crit-{p_idx}-{f_idx}-{}", t.line + 1);
-                        new_targets.insert(
-                            item_id.clone(),
-                            self.make_overview_jump(
-                                project_in_ws,
-                                &bundle.project.path,
-                                &file.path,
-                                t.line + 1,
-                            ),
-                        );
-                        all_critical_items.push(json!({
-                            "id": item_id,
-                            "text": t.title,
-                            "detail": format!("{} · {}", bundle.project.name, file.display),
-                            "icon": "winc:warning",
-                            "tooltip": format!("{} → {}:{}", bundle.project.name, file.display, t.line + 1)
-                        }));
-                    }
+                let (ov_doing_nodes, ov_doing_cnt) = build_doing_tree_items(
+                    &file.parsed,
+                    &format!("ov-doing-{p_idx}-{f_idx}"),
+                    &display_ctx,
+                    &tooltip_prefix,
+                    &query,
+                    project_matches_query,
+                    now,
+                    &mut new_targets,
+                    &make_ov_jump,
+                );
+                all_doing_items.extend(ov_doing_nodes);
+                all_doing_count += ov_doing_cnt;
 
-                    if self.overview_hide_done && t.state != TaskState::Open {
-                        continue;
-                    }
+                for t in file.parsed.critical_tasks() {
                     if !matches_overview_query(&bundle.project.name, t, &query) {
                         continue;
                     }
-                    project_visible_tasks += 1;
-                    let item_id = format!("ov-task-{p_idx}-{f_idx}-{}", t.line + 1);
-                    new_targets.insert(
-                        item_id.clone(),
-                        self.make_overview_jump(
-                            project_in_ws,
-                            &bundle.project.path,
-                            &file.path,
-                            t.line + 1,
-                        ),
-                    );
-                    let icon = match t.state {
-                        TaskState::Done => "winc:check",
-                        TaskState::Cancelled => "winc:stop",
-                        TaskState::Open if t.is_doing() => "winc:run",
-                        TaskState::Open if t.is_critical_unstarted() => "winc:warning",
-                        TaskState::Open => "winc:task",
-                    };
-                    let section = if t.project_path.is_empty() {
-                        format!(":{}", t.line + 1)
-                    } else {
-                        format!("{} :{}", t.project_path.join("/"), t.line + 1)
-                    };
-                    task_nodes.push(json!({
+                    let item_id = format!("ov-crit-{p_idx}-{f_idx}-{}", t.line + 1);
+                    if let Some(jump) = make_ov_jump(t.line + 1) {
+                        new_targets.insert(item_id.clone(), jump);
+                    }
+                    let mut detail_parts = Vec::new();
+                    if t.has_subtasks() {
+                        detail_parts.push(format!(
+                            "{}/{}",
+                            t.subtask_stats.finished(),
+                            t.subtask_stats.total()
+                        ));
+                    }
+                    let ctx = t.full_context_path();
+                    if !ctx.is_empty() {
+                        detail_parts.push(ctx.join(" / "));
+                    }
+                    detail_parts.push(display_ctx.clone());
+                    all_critical_items.push(json!({
                         "id": item_id,
                         "text": t.title,
-                        "detail": section,
-                        "icon": icon
+                        "detail": detail_parts.join(" · "),
+                        "icon": "winc:warning",
+                        "tooltip": format!("{tooltip_prefix}:{}", t.line + 1)
                     }));
                 }
 
-                if !task_nodes.is_empty() {
+                let (doc_nodes, visible_in_file) = build_parsed_doc_tree_nodes(
+                    &file.parsed,
+                    &format!("ov-{p_idx}-{f_idx}"),
+                    !self.overview_hide_done,
+                    false,
+                    false,
+                    &query,
+                    project_matches_query,
+                    MAX_OVERVIEW_TREE_DEPTH,
+                    &mut new_targets,
+                    &make_ov_jump,
+                );
+                project_visible_tasks += visible_in_file;
+
+                if !doc_nodes.is_empty() {
                     let file_id = format!("ov-file-{p_idx}-{f_idx}");
                     new_targets.insert(
                         file_id.clone(),
                         self.make_overview_jump(project_in_ws, &bundle.project.path, &file.path, 1),
                     );
+                    let open_in_file = file
+                        .parsed
+                        .tasks()
+                        .filter(|t| !t.in_archive && t.state == TaskState::Open)
+                        .count();
+                    let file_count = if open_in_file > 0 {
+                        open_in_file
+                    } else {
+                        visible_in_file
+                    };
                     file_nodes.push(json!({
                         "id": file_id,
                         "text": file.display,
                         "icon": "winc:file",
                         "expanded": true,
-                        "count": task_nodes.len(),
-                        "items": task_nodes
+                        "count": file_count,
+                        "items": doc_nodes
                     }));
                 }
             }
@@ -2518,13 +2531,13 @@ impl App {
         let titles = if zh {
             vec![
                 format!("全部项目 ({total_projects})"),
-                format!("全部进行中 ({})", all_doing_items.len()),
+                format!("全部进行中 ({all_doing_count})"),
                 format!("全部高优 ({})", all_critical_items.len()),
             ]
         } else {
             vec![
                 format!("Projects ({total_projects})"),
-                format!("All Doing ({})", all_doing_items.len()),
+                format!("All Doing ({all_doing_count})"),
                 format!("All Critical ({})", all_critical_items.len()),
             ]
         };
@@ -2600,14 +2613,12 @@ impl App {
             let pct = (ratio * 100.0).round() as u32;
             let progress_text = if zh {
                 format!(
-                    "{total_projects} 个项目 · {total_finished}/{total_tasks} 已完成 ({pct}%) · {} 进行中 · {} 高优",
-                    all_doing_items.len(),
+                    "{total_projects} 个项目 · {total_finished}/{total_tasks} 已完成 ({pct}%) · {all_doing_count} 进行中 · {} 高优",
                     all_critical_items.len()
                 )
             } else {
                 format!(
-                    "{total_projects} projects · {total_finished}/{total_tasks} done ({pct}%) · {} doing · {} critical",
-                    all_doing_items.len(),
+                    "{total_projects} projects · {total_finished}/{total_tasks} done ({pct}%) · {all_doing_count} doing · {} critical",
                     all_critical_items.len()
                 )
             };
@@ -2659,123 +2670,27 @@ impl App {
     }
 
     fn build_file_tree_node(&mut self, src: &TodoSource, query: &str) -> Option<Value> {
-        let mut root_children: Vec<Value> = Vec::new();
-        let mut current_project: Option<(String, String, String, Vec<Value>)> = None;
-
-        let flush_project = |current: &mut Option<(String, String, String, Vec<Value>)>,
-                             out: &mut Vec<Value>| {
-            if let Some((proj_id, name, detail, tasks)) = current.take()
-                && (!tasks.is_empty() || query.is_empty())
-            {
-                let mut node = serde_json::Map::new();
-                node.insert("id".into(), json!(proj_id));
-                node.insert("text".into(), json!(name));
-                if !detail.is_empty() {
-                    node.insert("detail".into(), json!(detail));
-                }
-                node.insert("icon".into(), json!("winc:list"));
-                node.insert("expanded".into(), json!(true));
-                if !tasks.is_empty() {
-                    node.insert("count".into(), json!(tasks.len()));
-                    node.insert("items".into(), json!(tasks));
-                }
-                out.push(Value::Object(node));
-            }
+        let make_jump = |line: usize| {
+            src.path.clone().map(|path| JumpAction::OpenFile {
+                path,
+                remote: src.remote.clone(),
+                line,
+                column: 1,
+            })
         };
 
-        for line in &src.parsed.lines {
-            match &line.kind {
-                LineKind::ArchiveHeader => {
-                    flush_project(&mut current_project, &mut root_children);
-                    if self.show_finished_in_files {
-                        let proj_id = format!("arch-{}-{}", src.key, line.index + 1);
-                        if let Some(path) = &src.path {
-                            self.sidebar_targets.insert(
-                                proj_id.clone(),
-                                JumpAction::OpenFile {
-                                    path: path.clone(),
-                                    remote: src.remote.clone(),
-                                    line: line.index + 1,
-                                    column: 1,
-                                },
-                            );
-                        }
-                        current_project =
-                            Some((proj_id, "Archive".to_owned(), String::new(), Vec::new()));
-                    }
-                }
-                LineKind::Project {
-                    name, in_archive, ..
-                } => {
-                    if *in_archive && !self.show_finished_in_files {
-                        continue;
-                    }
-                    flush_project(&mut current_project, &mut root_children);
-                    let proj_id = format!("proj-{}-{}", src.key, line.index + 1);
-                    if let Some(path) = &src.path {
-                        self.sidebar_targets.insert(
-                            proj_id.clone(),
-                            JumpAction::OpenFile {
-                                path: path.clone(),
-                                remote: src.remote.clone(),
-                                line: line.index + 1,
-                                column: 1,
-                            },
-                        );
-                    }
-                    let detail = src
-                        .parsed
-                        .project_stats_at(line.index)
-                        .filter(|s| s.total() > 0)
-                        .map(|s| format!("{}/{}", s.finished(), s.total()))
-                        .unwrap_or_default();
-                    current_project = Some((proj_id, name.clone(), detail, Vec::new()));
-                }
-                LineKind::Task(t) => {
-                    if t.in_archive && !self.show_finished_in_files {
-                        continue;
-                    }
-                    if t.state != TaskState::Open && !self.show_finished_in_files {
-                        continue;
-                    }
-                    if !matches_query(t, query) {
-                        continue;
-                    }
-                    let item_id = format!("ftask-{}-{}", src.key, t.line + 1);
-                    if let Some(path) = &src.path {
-                        self.sidebar_targets.insert(
-                            item_id.clone(),
-                            JumpAction::OpenFile {
-                                path: path.clone(),
-                                remote: src.remote.clone(),
-                                line: t.line + 1,
-                                column: 1,
-                            },
-                        );
-                    }
-                    let icon = match t.state {
-                        TaskState::Done => "winc:check",
-                        TaskState::Cancelled => "winc:stop",
-                        TaskState::Open if t.is_doing() => "winc:run",
-                        TaskState::Open if t.is_critical_unstarted() => "winc:warning",
-                        TaskState::Open => "winc:task",
-                    };
-                    let task_node = json!({
-                        "id": item_id,
-                        "text": t.title,
-                        "detail": format!(":{}", t.line + 1),
-                        "icon": icon
-                    });
-                    if let Some((_, _, _, list)) = &mut current_project {
-                        list.push(task_node);
-                    } else {
-                        root_children.push(task_node);
-                    }
-                }
-                _ => {}
-            }
-        }
-        flush_project(&mut current_project, &mut root_children);
+        let (root_children, _) = build_parsed_doc_tree_nodes(
+            &src.parsed,
+            &src.key,
+            self.show_finished_in_files,
+            true,
+            true,
+            query,
+            false,
+            MAX_SIDEBAR_TREE_DEPTH,
+            &mut self.sidebar_targets,
+            &make_jump,
+        );
 
         if root_children.is_empty() && !query.is_empty() {
             return None;
@@ -2787,16 +2702,8 @@ impl App {
             .filter(|t| !t.in_archive && t.state == TaskState::Open)
             .count();
         let file_id = format!("file-{}", src.key);
-        if let Some(path) = &src.path {
-            self.sidebar_targets.insert(
-                file_id.clone(),
-                JumpAction::OpenFile {
-                    path: path.clone(),
-                    remote: src.remote.clone(),
-                    line: 1,
-                    column: 1,
-                },
-            );
+        if let Some(jump) = make_jump(1) {
+            self.sidebar_targets.insert(file_id.clone(), jump);
         }
         Some(json!({
             "id": file_id,
@@ -2839,6 +2746,538 @@ impl App {
     }
 }
 
+fn task_icon(t: &TaskItem) -> &'static str {
+    match t.state {
+        TaskState::Done => "winc:check",
+        TaskState::Cancelled => "winc:stop",
+        TaskState::Open if t.is_doing() => "winc:run",
+        TaskState::Open if t.is_critical_unstarted() => "winc:warning",
+        TaskState::Open => "winc:task",
+    }
+}
+
+fn task_self_matches_query(task: &TaskItem, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if task.title.to_ascii_lowercase().contains(query_lower) {
+        return true;
+    }
+    task.tags.iter().any(|t| {
+        let full = format!("@{}", t.name.to_ascii_lowercase());
+        full.contains(query_lower)
+    })
+}
+
+enum DocNodeKind {
+    ArchiveHeader,
+    Project {
+        in_archive: bool,
+        open_count: usize,
+    },
+    Task {
+        state: TaskState,
+        in_archive: bool,
+        is_doing: bool,
+        open_subtasks: usize,
+        self_matches: bool,
+    },
+}
+
+struct DocTreeNode {
+    id: String,
+    line_1based: usize,
+    text: String,
+    detail: String,
+    icon: &'static str,
+    kind: DocNodeKind,
+    children: Vec<DocTreeNode>,
+}
+
+struct TreeRenderCtx<'a> {
+    show_finished: bool,
+    include_archive: bool,
+    keep_empty_projects: bool,
+    query: &'a str,
+    base_matches_query: bool,
+    max_depth: usize,
+    targets: &'a mut HashMap<String, JumpAction>,
+    make_jump: &'a dyn Fn(usize) -> Option<JumpAction>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_parsed_doc_tree_nodes(
+    parsed: &ParsedDoc,
+    id_prefix: &str,
+    show_finished: bool,
+    include_archive: bool,
+    keep_empty_projects: bool,
+    query: &str,
+    base_matches_query: bool,
+    max_depth: usize,
+    targets: &mut HashMap<String, JumpAction>,
+    make_jump: &dyn Fn(usize) -> Option<JumpAction>,
+) -> (Vec<Value>, usize) {
+    let mut roots: Vec<DocTreeNode> = Vec::new();
+    // Stack of (indent_width, is_archive_root, node)
+    let mut stack: Vec<(usize, bool, DocTreeNode)> = Vec::new();
+
+    let pop_one = |stack: &mut Vec<(usize, bool, DocTreeNode)>, roots: &mut Vec<DocTreeNode>| {
+        if let Some((_, _, node)) = stack.pop() {
+            if let Some((_, _, parent)) = stack.last_mut() {
+                parent.children.push(node);
+            } else {
+                roots.push(node);
+            }
+        }
+    };
+
+    for line in &parsed.lines {
+        match &line.kind {
+            LineKind::Empty | LineKind::Comment => {}
+            LineKind::ArchiveHeader => {
+                while !stack.is_empty() {
+                    pop_one(&mut stack, &mut roots);
+                }
+                stack.push((
+                    0,
+                    true,
+                    DocTreeNode {
+                        id: format!("arch-{id_prefix}-{}", line.index + 1),
+                        line_1based: line.index + 1,
+                        text: "Archive".to_owned(),
+                        detail: String::new(),
+                        icon: "winc:archive",
+                        kind: DocNodeKind::ArchiveHeader,
+                        children: Vec::new(),
+                    },
+                ));
+            }
+            LineKind::Project {
+                name,
+                indent_width,
+                in_archive,
+            } => {
+                while stack
+                    .last()
+                    .is_some_and(|(w, is_arch, _)| !*is_arch && *w >= *indent_width)
+                {
+                    pop_one(&mut stack, &mut roots);
+                }
+                let stats = parsed.project_stats_at(line.index);
+                let detail = stats
+                    .filter(|s| s.total() > 0)
+                    .map(|s| format!("{}/{}", s.finished(), s.total()))
+                    .unwrap_or_default();
+                let open_count = stats.map_or(0, |s| s.open);
+                stack.push((
+                    *indent_width,
+                    false,
+                    DocTreeNode {
+                        id: format!("proj-{id_prefix}-{}", line.index + 1),
+                        line_1based: line.index + 1,
+                        text: name.clone(),
+                        detail,
+                        icon: "winc:list",
+                        kind: DocNodeKind::Project {
+                            in_archive: *in_archive,
+                            open_count,
+                        },
+                        children: Vec::new(),
+                    },
+                ));
+            }
+            LineKind::Task(t) => {
+                while stack
+                    .last()
+                    .is_some_and(|(w, is_arch, _)| !*is_arch && *w >= t.indent_width)
+                {
+                    pop_one(&mut stack, &mut roots);
+                }
+                let detail = if !t.in_archive && t.has_subtasks() {
+                    format!(
+                        "{}/{} · :{}",
+                        t.subtask_stats.finished(),
+                        t.subtask_stats.total(),
+                        t.line + 1
+                    )
+                } else {
+                    format!(":{}", t.line + 1)
+                };
+                stack.push((
+                    t.indent_width,
+                    false,
+                    DocTreeNode {
+                        id: format!("ftask-{id_prefix}-{}", t.line + 1),
+                        line_1based: t.line + 1,
+                        text: t.title.clone(),
+                        detail,
+                        icon: task_icon(t),
+                        kind: DocNodeKind::Task {
+                            state: t.state,
+                            in_archive: t.in_archive,
+                            is_doing: t.is_doing(),
+                            open_subtasks: t.subtask_stats.open,
+                            self_matches: task_self_matches_query(t, query),
+                        },
+                        children: Vec::new(),
+                    },
+                ));
+            }
+            LineKind::Text { indent_width, .. } => {
+                while stack
+                    .last()
+                    .is_some_and(|(w, is_arch, _)| !*is_arch && *w >= *indent_width)
+                {
+                    pop_one(&mut stack, &mut roots);
+                }
+            }
+        }
+    }
+    while !stack.is_empty() {
+        pop_one(&mut stack, &mut roots);
+    }
+
+    let mut ctx = TreeRenderCtx {
+        show_finished,
+        include_archive,
+        keep_empty_projects,
+        query,
+        base_matches_query,
+        max_depth,
+        targets,
+        make_jump,
+    };
+    render_doc_tree_slice(roots, false, 0, &mut ctx)
+}
+
+fn render_doc_tree_slice(
+    nodes: Vec<DocTreeNode>,
+    ancestor_matched: bool,
+    depth: usize,
+    ctx: &mut TreeRenderCtx<'_>,
+) -> (Vec<Value>, usize) {
+    let mut out = Vec::new();
+    let mut total_tasks = 0usize;
+
+    for node in nodes {
+        match node.kind {
+            DocNodeKind::ArchiveHeader => {
+                if !ctx.include_archive || !ctx.show_finished {
+                    continue;
+                }
+                let (children, child_tasks) =
+                    render_doc_tree_slice(node.children, ancestor_matched, depth + 1, ctx);
+                if children.is_empty() && !ctx.query.is_empty() {
+                    continue;
+                }
+                if let Some(jump) = (ctx.make_jump)(node.line_1based) {
+                    ctx.targets.insert(node.id.clone(), jump);
+                }
+                total_tasks += child_tasks;
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".into(), json!(node.id));
+                obj.insert("text".into(), json!(node.text));
+                obj.insert("icon".into(), json!(node.icon));
+                obj.insert("expanded".into(), json!(true));
+                if !children.is_empty() {
+                    obj.insert("count".into(), json!(children.len()));
+                    if depth >= ctx.max_depth {
+                        out.push(Value::Object(obj));
+                        out.extend(children);
+                    } else {
+                        obj.insert("items".into(), json!(children));
+                        out.push(Value::Object(obj));
+                    }
+                } else {
+                    out.push(Value::Object(obj));
+                }
+            }
+            DocNodeKind::Project {
+                in_archive,
+                open_count,
+            } => {
+                if in_archive && (!ctx.include_archive || !ctx.show_finished) {
+                    continue;
+                }
+                let self_matches =
+                    !ctx.query.is_empty() && node.text.to_ascii_lowercase().contains(ctx.query);
+                let (children, child_tasks) = render_doc_tree_slice(
+                    node.children,
+                    ancestor_matched || self_matches,
+                    depth + 1,
+                    ctx,
+                );
+                let keep = !children.is_empty()
+                    || (ctx.keep_empty_projects && ctx.query.is_empty() && !in_archive);
+                if !keep {
+                    continue;
+                }
+                if let Some(jump) = (ctx.make_jump)(node.line_1based) {
+                    ctx.targets.insert(node.id.clone(), jump);
+                }
+                total_tasks += child_tasks;
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".into(), json!(node.id));
+                obj.insert("text".into(), json!(node.text));
+                if !node.detail.is_empty() {
+                    obj.insert("detail".into(), json!(node.detail));
+                }
+                obj.insert("icon".into(), json!(node.icon));
+                obj.insert("expanded".into(), json!(true));
+                if !children.is_empty() {
+                    let count = if open_count > 0 {
+                        open_count
+                    } else {
+                        children.len()
+                    };
+                    obj.insert("count".into(), json!(count));
+                    if depth >= ctx.max_depth {
+                        out.push(Value::Object(obj));
+                        out.extend(children);
+                    } else {
+                        obj.insert("items".into(), json!(children));
+                        out.push(Value::Object(obj));
+                    }
+                } else {
+                    out.push(Value::Object(obj));
+                }
+            }
+            DocNodeKind::Task {
+                state,
+                in_archive,
+                is_doing,
+                open_subtasks,
+                self_matches,
+            } => {
+                if in_archive && (!ctx.include_archive || !ctx.show_finished) {
+                    continue;
+                }
+                let (children, child_tasks) = render_doc_tree_slice(
+                    node.children,
+                    ancestor_matched || self_matches,
+                    depth + 1,
+                    ctx,
+                );
+                let state_visible =
+                    ctx.show_finished || state == TaskState::Open || !children.is_empty();
+                let query_visible = ctx.query.is_empty()
+                    || ctx.base_matches_query
+                    || ancestor_matched
+                    || self_matches
+                    || !children.is_empty();
+                if !(state_visible && query_visible) {
+                    continue;
+                }
+                if let Some(jump) = (ctx.make_jump)(node.line_1based) {
+                    ctx.targets.insert(node.id.clone(), jump);
+                }
+                total_tasks += 1 + child_tasks;
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".into(), json!(node.id));
+                obj.insert("text".into(), json!(node.text));
+                obj.insert("detail".into(), json!(node.detail));
+                obj.insert("icon".into(), json!(node.icon));
+                if !children.is_empty() {
+                    if open_subtasks > 0 {
+                        obj.insert("count".into(), json!(open_subtasks));
+                    }
+                    if depth >= ctx.max_depth {
+                        out.push(Value::Object(obj));
+                        out.extend(children);
+                    } else {
+                        let expanded = open_subtasks > 0 || is_doing || !ctx.query.is_empty();
+                        obj.insert("expanded".into(), json!(expanded));
+                        obj.insert("items".into(), json!(children));
+                        out.push(Value::Object(obj));
+                    }
+                } else {
+                    out.push(Value::Object(obj));
+                }
+            }
+        }
+    }
+
+    (out, total_tasks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_doing_tree_items(
+    parsed: &ParsedDoc,
+    id_prefix: &str,
+    display_context: &str,
+    tooltip_prefix: &str,
+    query: &str,
+    base_matches_query: bool,
+    now: chrono::NaiveDateTime,
+    targets: &mut HashMap<String, JumpAction>,
+    make_jump: &dyn Fn(usize) -> Option<JumpAction>,
+) -> (Vec<Value>, usize) {
+    let mut items = Vec::new();
+    let mut matched_doing = 0usize;
+
+    for t in parsed.doing_tasks() {
+        // Avoid duplicating a doing subtask at top level when an ancestor is already Doing;
+        // it will appear nested inside the doing ancestor's expandable subtask tree.
+        if parsed.has_doing_ancestor(t.line) {
+            continue;
+        }
+        let root_self_matches = base_matches_query || matches_query(t, query);
+        let (sub_nodes, nested_doing) = build_doing_subtasks(
+            parsed,
+            t.line,
+            id_prefix,
+            tooltip_prefix,
+            query,
+            root_self_matches,
+            1,
+            now,
+            targets,
+            make_jump,
+        );
+        if !query.is_empty() && !root_self_matches && sub_nodes.is_empty() {
+            continue;
+        }
+
+        let item_id = format!("{id_prefix}-{}", t.line + 1);
+        if let Some(jump) = make_jump(t.line + 1) {
+            targets.insert(item_id.clone(), jump);
+        }
+        matched_doing += (usize::from(query.is_empty() || root_self_matches) + nested_doing).max(1);
+
+        let mut detail_parts = Vec::new();
+        if let Some(elapsed) = t.started_raw().and_then(|s| compute_lasted(s, now)) {
+            detail_parts.push(elapsed);
+        }
+        if t.has_subtasks() {
+            detail_parts.push(format!(
+                "{}/{}",
+                t.subtask_stats.finished(),
+                t.subtask_stats.total()
+            ));
+        }
+        let ctx = t.full_context_path();
+        if ctx.is_empty() {
+            detail_parts.push(display_context.to_owned());
+        } else {
+            detail_parts.push(format!("{} · {display_context}", ctx.join(" / ")));
+        }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(item_id));
+        obj.insert("text".into(), json!(t.title));
+        obj.insert("detail".into(), json!(detail_parts.join(" · ")));
+        obj.insert("icon".into(), json!("winc:run"));
+        obj.insert(
+            "tooltip".into(),
+            json!(format!("{tooltip_prefix}:{}", t.line + 1)),
+        );
+        if !sub_nodes.is_empty() {
+            obj.insert("expanded".into(), json!(true));
+            if t.subtask_stats.open > 0 {
+                obj.insert("count".into(), json!(t.subtask_stats.open));
+            }
+            obj.insert("items".into(), json!(sub_nodes));
+        }
+        items.push(Value::Object(obj));
+    }
+
+    (items, matched_doing)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_doing_subtasks(
+    parsed: &ParsedDoc,
+    parent_line: usize,
+    id_prefix: &str,
+    tooltip_prefix: &str,
+    query: &str,
+    ancestor_matched: bool,
+    depth: usize,
+    now: chrono::NaiveDateTime,
+    targets: &mut HashMap<String, JumpAction>,
+    make_jump: &dyn Fn(usize) -> Option<JumpAction>,
+) -> (Vec<Value>, usize) {
+    let mut out = Vec::new();
+    let mut doing_count = 0usize;
+
+    for child in parsed.direct_subtasks(parent_line) {
+        let child_self_matches = task_self_matches_query(child, query);
+        let (grand_children, nested_doing) = build_doing_subtasks(
+            parsed,
+            child.line,
+            id_prefix,
+            tooltip_prefix,
+            query,
+            ancestor_matched || child_self_matches,
+            depth + 1,
+            now,
+            targets,
+            make_jump,
+        );
+
+        let actionable = child.state == TaskState::Open || !grand_children.is_empty();
+        if !actionable {
+            continue;
+        }
+        let query_ok = query.is_empty()
+            || ancestor_matched
+            || child_self_matches
+            || !grand_children.is_empty();
+        if !query_ok {
+            continue;
+        }
+
+        let item_id = format!("{id_prefix}-{}", child.line + 1);
+        if let Some(jump) = make_jump(child.line + 1) {
+            targets.insert(item_id.clone(), jump);
+        }
+        doing_count += usize::from(child.is_doing()) + nested_doing;
+
+        let mut detail_parts = Vec::new();
+        if child.is_doing()
+            && let Some(elapsed) = child.started_raw().and_then(|s| compute_lasted(s, now))
+        {
+            detail_parts.push(elapsed);
+        }
+        if child.has_subtasks() {
+            detail_parts.push(format!(
+                "{}/{}",
+                child.subtask_stats.finished(),
+                child.subtask_stats.total()
+            ));
+        }
+        detail_parts.push(format!(":{}", child.line + 1));
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(item_id));
+        obj.insert("text".into(), json!(child.title));
+        obj.insert("detail".into(), json!(detail_parts.join(" · ")));
+        obj.insert("icon".into(), json!(task_icon(child)));
+        obj.insert(
+            "tooltip".into(),
+            json!(format!("{tooltip_prefix}:{}", child.line + 1)),
+        );
+        if !grand_children.is_empty() {
+            if child.subtask_stats.open > 0 {
+                obj.insert("count".into(), json!(child.subtask_stats.open));
+            }
+            if depth >= MAX_DOING_TREE_DEPTH {
+                out.push(Value::Object(obj));
+                out.extend(grand_children);
+            } else {
+                obj.insert("expanded".into(), json!(true));
+                obj.insert("items".into(), json!(grand_children));
+                out.push(Value::Object(obj));
+            }
+        } else {
+            out.push(Value::Object(obj));
+        }
+    }
+
+    (out, doing_count)
+}
+
 fn live_doc_overrides(open_docs: &HashMap<u64, TrackedDoc>) -> HashMap<String, (&str, &ParsedDoc)> {
     let mut overrides = HashMap::new();
     for doc in open_docs.values() {
@@ -2871,20 +3310,13 @@ fn matches_query(task: &TaskItem, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
     }
-    if task.title.to_ascii_lowercase().contains(query_lower) {
+    if task_self_matches_query(task, query_lower) {
         return true;
     }
-    if task
-        .project_path
+    task.project_path
         .iter()
+        .chain(task.parent_tasks.iter())
         .any(|p| p.to_ascii_lowercase().contains(query_lower))
-    {
-        return true;
-    }
-    task.tags.iter().any(|t| {
-        let full = format!("@{}", t.name.to_ascii_lowercase());
-        full.contains(query_lower)
-    })
 }
 
 fn matches_overview_query(project_name: &str, task: &TaskItem, query_lower: &str) -> bool {
@@ -3899,5 +4331,218 @@ mod tests {
         assert!(!app.embedded_truncated_by_files);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nested_todos_render_multi_level_files_doing_subtasks_breadcrumbs_and_parent_decorations() {
+        let (mut app, out) = test_app();
+        app.sidebar_open = true;
+        let text = "\
+☐ 一级todo @started(26-12-31 10:46)
+    ✔ 1.1 @done(26-12-31 10:48)
+    ☐ 1.2 @started(26-12-31 10:49)
+        ☐ 1.2.1 @critical
+        ☐ 1.2.2
+☐ 2# @started(26-12-31 10:46)
+    ☐ 2.1
+";
+        app.handle_notification(
+            "winc/documentOpened",
+            json!({
+                "document": 7,
+                "revision": 1,
+                "name": "TODO",
+                "path": "/virtual/TODO",
+                "text": text
+            }),
+        );
+
+        let frames = decode_frames(&out.lock().unwrap());
+
+        // 1. Check inline decorations: line 1 has subtask progress 1/4 (25%) and complete-subtree + add-subtask menu items.
+        let deco = frames
+            .iter()
+            .rfind(|m| m.get("method") == Some(&json!("winc/setDecorations")))
+            .expect("setDecorations frame");
+        let deco_items = deco["params"]["items"].as_array().unwrap();
+        let line1_deco = deco_items
+            .iter()
+            .find(|i| i["line"] == json!(1))
+            .expect("line 1 decoration");
+        assert!(line1_deco["text"].as_str().unwrap().contains("1/4 (25%)"));
+        let line1_menu = line1_deco["menu"].as_array().unwrap();
+        assert!(
+            line1_menu
+                .iter()
+                .any(|m| m["id"] == json!("complete-subtree"))
+        );
+        assert!(line1_menu.iter().any(|m| m["id"] == json!("add-subtask")));
+
+        // 2. Check status bar includes parent subtask progress `(1/4)`.
+        let status = frames
+            .iter()
+            .rfind(|m| m.get("method") == Some(&json!("winc/setStatus")))
+            .expect("setStatus frame");
+        assert!(status["params"]["text"].as_str().unwrap().contains("(1/4)"));
+
+        // 3. Check sidebar render:
+        let render = frames
+            .iter()
+            .rfind(|m| m.get("method") == Some(&json!("winc/render")))
+            .expect("winc/render frame");
+        let tabs = render["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == json!("todo-tabs"))
+            .expect("todo-tabs");
+        let children = tabs["children"].as_array().unwrap();
+
+        // 3a. Doing tab: 2 top-level roots (`一级todo`, `2#`) — `1.2` is nested under `一级todo`, NOT duplicated at top level!
+        let doing_tree = children[0]["items"].as_array().unwrap();
+        assert_eq!(doing_tree.len(), 2);
+        assert_eq!(doing_tree[0]["text"], json!("一级todo"));
+        let sub_under_root = doing_tree[0]["items"].as_array().unwrap();
+        // `1.1` is Done (hidden in Doing), so only `1.2` appears under `一级todo`, with `1.2.1` & `1.2.2` nested under `1.2`.
+        assert_eq!(sub_under_root.len(), 1);
+        assert_eq!(sub_under_root[0]["text"], json!("1.2"));
+        assert_eq!(sub_under_root[0]["icon"], json!("winc:run"));
+        let grand_under_12 = sub_under_root[0]["items"].as_array().unwrap();
+        assert_eq!(grand_under_12.len(), 2);
+        assert_eq!(grand_under_12[0]["text"], json!("1.2.1"));
+        assert_eq!(grand_under_12[1]["text"], json!("1.2.2"));
+        // Tab title still reports all 3 doing tasks (`一级todo`, `1.2`, `2#`).
+        assert_eq!(tabs["titles"][0], json!("Doing (3)"));
+
+        // 3b. Critical tab: `1.2.1` carries full parent breadcrumb `一级todo / 1.2 · TODO`.
+        let crit_tree = children[1]["items"].as_array().unwrap();
+        assert_eq!(crit_tree.len(), 1);
+        assert_eq!(crit_tree[0]["text"], json!("1.2.1"));
+        assert!(
+            crit_tree[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("一级todo / 1.2")
+        );
+
+        // 3c. Files tab: multi-level tree under file node (`一级todo -> 1.2 -> [1.2.1, 1.2.2]`).
+        let files_tree = children[2]["children"][1]["items"].as_array().unwrap();
+        assert_eq!(files_tree.len(), 1);
+        let root_tasks = files_tree[0]["items"].as_array().unwrap();
+        assert_eq!(root_tasks.len(), 2);
+        assert_eq!(root_tasks[0]["text"], json!("一级todo"));
+        assert_eq!(root_tasks[0]["items"][0]["text"], json!("1.2"));
+        assert_eq!(
+            root_tasks[0]["items"][0]["items"].as_array().unwrap().len(),
+            2
+        );
+
+        // 4. Filter by leaf `1.2.2` preserves ancestor chain in both Doing and Files views.
+        out.lock().unwrap().clear();
+        app.handle_notification(
+            "winc/input",
+            json!({ "page": SIDEBAR_PAGE_ID, "id": "todo-filter", "value": "1.2.2" }),
+        );
+        let filtered_frames = decode_frames(&out.lock().unwrap());
+        let filtered_render = filtered_frames
+            .iter()
+            .rfind(|m| m.get("method") == Some(&json!("winc/render")))
+            .expect("filtered render");
+        let f_tabs = filtered_render["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == json!("todo-tabs"))
+            .unwrap();
+        let f_doing = f_tabs["children"][0]["items"].as_array().unwrap();
+        assert_eq!(f_doing.len(), 1);
+        assert_eq!(f_doing[0]["text"], json!("一级todo"));
+        assert_eq!(f_doing[0]["items"][0]["text"], json!("1.2"));
+        assert_eq!(f_doing[0]["items"][0]["items"][0]["text"], json!("1.2.2"));
+        let f_files = f_tabs["children"][2]["children"][1]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(f_files[0]["items"][0]["text"], json!("一级todo"));
+        assert_eq!(
+            f_files[0]["items"][0]["items"][0]["items"][0]["text"],
+            json!("1.2.2")
+        );
+    }
+
+    #[test]
+    fn overview_renders_nested_task_tree_and_expandable_all_doing() {
+        let (mut app, out) = test_app();
+        let cfg = Config::default();
+        let text = "\
+☐ 一级todo @started(26-12-31 10:46)
+    ☐ 1.1
+    ☐ 1.2
+        ☐ 1.2.1 @critical
+";
+        app.overview_open = true;
+        app.projects_loaded = true;
+        app.projects_bundles = vec![ProjectTodoBundle {
+            project: ProjectInfo {
+                path: "/virtual/proj".to_owned(),
+                remote: None,
+                name: "proj".to_owned(),
+                pinned: false,
+                opened_at: None,
+                window: Some(1),
+            },
+            files: vec![DiskTodoFile {
+                path: "/virtual/proj/TODO".to_owned(),
+                display: "TODO".to_owned(),
+                text: text.to_owned(),
+                parsed: ParsedDoc::parse(text, &cfg),
+            }],
+            open_count: 4,
+            done_count: 0,
+            cancelled_count: 0,
+            doing_count: 1,
+            critical_count: 1,
+        }];
+        app.render_overview();
+
+        let frames = decode_frames(&out.lock().unwrap());
+        let render = frames
+            .iter()
+            .rfind(|m| m.get("method") == Some(&json!("winc/render")))
+            .expect("overview render");
+        let tabs = render["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == json!("ov-tabs"))
+            .unwrap();
+        let children = tabs["children"].as_array().unwrap();
+
+        // Projects tab: proj -> TODO -> 一级todo -> [1.1, 1.2 -> [1.2.1]]
+        let proj_tree = children[0]["items"].as_array().unwrap();
+        let file_items = proj_tree[0]["items"][0]["items"].as_array().unwrap();
+        assert_eq!(file_items.len(), 1);
+        assert_eq!(file_items[0]["text"], json!("一级todo"));
+        assert_eq!(file_items[0]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            file_items[0]["items"][1]["items"][0]["text"],
+            json!("1.2.1")
+        );
+
+        // All Doing tab: expandable subtasks under 一级todo
+        let all_doing = children[1]["items"].as_array().unwrap();
+        assert_eq!(all_doing.len(), 1);
+        assert_eq!(all_doing[0]["text"], json!("一级todo"));
+        assert_eq!(all_doing[0]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(all_doing[0]["items"][1]["items"][0]["text"], json!("1.2.1"));
+
+        // All Critical tab: breadcrumb includes 一级todo / 1.2
+        let all_crit = children[2]["items"].as_array().unwrap();
+        assert_eq!(all_crit.len(), 1);
+        assert!(
+            all_crit[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("一级todo / 1.2")
+        );
     }
 }
